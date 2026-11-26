@@ -34,7 +34,7 @@ static uint8_t remote_keys;
 static QueueHandle_t key_events;
 void ble_store_config_init(void);
 
-enum { KEY_F5 = 1, KEY_UP = 2, KEY_DOWN = 4, KEY_LEFT = 8, KEY_RIGHT = 16, KEY_ENTER = 32 };
+enum { KEY_F5 = 1, KEY_UP = 2, KEY_DOWN = 4, KEY_LEFT = 8, KEY_RIGHT = 16, KEY_ENTER = 32, KEY_ESCAPE = 64, KEY_BACKSPACE = 128 };
 
 static void forward_key_state(uint8_t keys)
 {
@@ -191,6 +191,8 @@ static int scan_event(struct ble_gap_event *event, void *arg)
                     case HID_KEY_ARROW_LEFT: keys |= KEY_LEFT; break;
                     case HID_KEY_ARROW_RIGHT: keys |= KEY_RIGHT; break;
                     case HID_KEY_ENTER: keys |= KEY_ENTER; break;
+                    case HID_KEY_POWER: keys |= KEY_ESCAPE; break;
+                    case 0xf1: keys |= KEY_BACKSPACE; break;
                     default: break;
                     }
                 }
@@ -339,6 +341,8 @@ void app_main(void)
             if (state & KEY_LEFT) keys[n++] = HID_KEY_ARROW_LEFT;
             if (state & KEY_RIGHT) keys[n++] = HID_KEY_ARROW_RIGHT;
             if (state & KEY_ENTER) keys[n++] = HID_KEY_ENTER;
+            if (state & KEY_ESCAPE) keys[n++] = HID_KEY_ESCAPE;
+            if (state & KEY_BACKSPACE) keys[n++] = HID_KEY_BACKSPACE;
             bool sent = false;
             for (int i = 0; i < 100 && tud_mounted(); ++i) {
                 if (tud_hid_ready() && tud_hid_keyboard_report(REPORT_ID,
