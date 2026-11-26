@@ -30,13 +30,13 @@ static uint16_t service_start, service_end;
 static struct { uint16_t value, end, cccd; } reports[16];
 static unsigned report_count, report_index;
 static bool discovering;
-static uint8_t remote_keys;
+static uint16_t remote_keys;
 static QueueHandle_t key_events;
 void ble_store_config_init(void);
 
-enum { KEY_F5 = 1, KEY_UP = 2, KEY_DOWN = 4, KEY_LEFT = 8, KEY_RIGHT = 16, KEY_ENTER = 32, KEY_ESCAPE = 64, KEY_BACKSPACE = 128 };
+enum { KEY_F5 = 1, KEY_UP = 2, KEY_DOWN = 4, KEY_LEFT = 8, KEY_RIGHT = 16, KEY_ENTER = 32, KEY_ESCAPE = 64, KEY_BACKSPACE = 128, KEY_CTRL_Y = 256, KEY_CTRL_Z = 512 };
 
-static void forward_key_state(uint8_t keys)
+static void forward_key_state(uint16_t keys)
 {
     if (keys == remote_keys) return;
     if (xQueueSend(key_events, &keys, 0) == pdTRUE)
@@ -182,7 +182,7 @@ static int scan_event(struct ble_gap_event *event, void *arg)
                      copied < len ? " (truncated)" : "");
             ESP_LOG_BUFFER_HEX(BLE_TAG, data, copied);
             if (event->notify_rx.attr_handle == REMOTE_KEYBOARD_HANDLE && len == 8) {
-                uint8_t keys = 0;
+                uint16_t keys = 0;
                 for (unsigned i = 2; i < 8; ++i) {
                     switch (data[i]) {
                     case HID_KEY_F5: keys |= KEY_F5; break;
@@ -193,6 +193,8 @@ static int scan_event(struct ble_gap_event *event, void *arg)
                     case HID_KEY_ENTER: keys |= KEY_ENTER; break;
                     case HID_KEY_POWER: keys |= KEY_ESCAPE; break;
                     case 0xf1: keys |= KEY_BACKSPACE; break;
+                    case HID_KEY_VOLUME_UP: keys |= KEY_CTRL_Y; break;
+                    case HID_KEY_VOLUME_DOWN: keys |= KEY_CTRL_Z; break;
                     default: break;
                     }
                 }
@@ -295,7 +297,7 @@ static void send_test(void)
 
 void app_main(void)
 {
-    key_events = xQueueCreate(32, sizeof(uint8_t));
+    key_events = xQueueCreate(32, sizeof(uint16_t));
     assert(key_events != NULL);
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(nimble_port_init());
@@ -329,9 +331,9 @@ void app_main(void)
     bool last = gpio_get_level(BUTTON);
     bool stable = last;
     int same_samples = 0;
-    uint8_t usb_keys = 0;
+    uint16_t usb_keys = 0;
     while (true) {
-        uint8_t state;
+        uint16_t state;
         while (xQueueReceive(key_events, &state, 0) == pdTRUE) {
             uint8_t keys[6] = {0};
             unsigned n = 0;
@@ -343,10 +345,12 @@ void app_main(void)
             if (state & KEY_ENTER) keys[n++] = HID_KEY_ENTER;
             if (state & KEY_ESCAPE) keys[n++] = HID_KEY_ESCAPE;
             if (state & KEY_BACKSPACE) keys[n++] = HID_KEY_BACKSPACE;
+            if (state & KEY_CTRL_Y) keys[n++] = HID_KEY_Y;
+            if (state & KEY_CTRL_Z) keys[n++] = HID_KEY_Z;
             bool sent = false;
             for (int i = 0; i < 100 && tud_mounted(); ++i) {
                 if (tud_hid_ready() && tud_hid_keyboard_report(REPORT_ID,
-                        (state & KEY_F5) ? KEYBOARD_MODIFIER_LEFTCTRL : 0, keys)) {
+                        (state & (KEY_F5 | KEY_CTRL_Y | KEY_CTRL_Z)) ? KEYBOARD_MODIFIER_LEFTCTRL : 0, keys)) {
                     sent = true;
                     break;
                 }
@@ -354,7 +358,7 @@ void app_main(void)
             }
             if (sent) {
                 usb_keys = state;
-                ESP_LOGI(TAG, "USB key state=0x%02x", state);
+                ESP_LOGI(TAG, "USB key state=0x%04x", state);
             } else {
                 usb_keys = 0;
                 ESP_LOGW(TAG, "USB keyboard unavailable; key event dropped");
