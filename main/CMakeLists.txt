@@ -1,1 +1,1 @@
-idf_component_register(SRCS "main.c" INCLUDE_DIRS "." REQUIRES esp_driver_gpio espressif__esp_tinyusb)
+idf_component_register(SRCS "main.c" INCLUDE_DIRS "." REQUIRES esp_driver_gpio espressif__esp_tinyusb bt nvs_flash)
