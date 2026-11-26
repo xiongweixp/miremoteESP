@@ -1,0 +1,15 @@
+# ESP-IDF build output and downloaded components
+/build/
+/build.*/
+/managed_components/
+
+# Local SDK configuration (keep sdkconfig.defaults)
+/sdkconfig
+/sdkconfig.old
+
+# Editor and operating system files
+/.vscode/
+/.idea/
+*~
+.DS_Store
+Thumbs.db
