@@ -30,11 +30,19 @@ static uint16_t service_start, service_end;
 static struct { uint16_t value, end, cccd; } reports[16];
 static unsigned report_count, report_index;
 static bool discovering;
+static struct { uint16_t start, end; } gatt_services[32];
+static unsigned gatt_service_count, gatt_service_index;
+static struct { uint16_t value, end, reference; } hid_inventory[40];
+static unsigned hid_inventory_count, hid_inventory_index;
+static uint16_t hid_map_handle;
+static struct { uint16_t uuid, handle; } device_info[8];
+static unsigned device_info_count, device_info_index;
+static uint16_t device_info_start;
 static uint16_t remote_keys;
 static QueueHandle_t key_events;
 void ble_store_config_init(void);
 
-enum { KEY_F5 = 1, KEY_UP = 2, KEY_DOWN = 4, KEY_LEFT = 8, KEY_RIGHT = 16, KEY_ENTER = 32, KEY_ESCAPE = 64, KEY_BACKSPACE = 128, KEY_CTRL_Y = 256, KEY_CTRL_Z = 512, KEY_ALT_ENTER = 1024 };
+enum { KEY_F5 = 1, KEY_UP = 2, KEY_DOWN = 4, KEY_LEFT = 8, KEY_RIGHT = 16, KEY_ENTER = 32, KEY_ESCAPE = 64, KEY_BACKSPACE = 128, KEY_CTRL_Y = 256, KEY_CTRL_Z = 512, KEY_CTRL_V = 1024, KEY_CTRL_C = 2048 };
 
 static void forward_key_state(uint16_t keys)
 {
@@ -47,6 +55,245 @@ static void forward_key_state(uint16_t keys)
 
 static void start_scan(void);
 static void next_report(uint16_t conn);
+static void discover_hid(uint16_t conn);
+
+static void discover_next_gatt_service(uint16_t conn);
+static void inspect_hid_references(uint16_t conn);
+static void read_next_device_info(uint16_t conn);
+static int hid_map_read(uint16_t conn, const struct ble_gatt_error *error,
+                        struct ble_gatt_attr *attr, void *arg);
+
+static int atvv_service_check(uint16_t conn, const struct ble_gatt_error *error,
+                              const struct ble_gatt_svc *svc, void *arg)
+{
+    (void)arg;
+    if (error->status == 0) {
+        ESP_LOGI(BLE_TAG, "ATVV service found start=%u end=%u", svc->start_handle, svc->end_handle);
+    } else {
+        ESP_LOGI(BLE_TAG, "ATVV service query complete status=%d", error->status);
+        device_info_index = 0;
+        read_next_device_info(conn);
+    }
+    return 0;
+}
+
+static int device_info_read(uint16_t conn, const struct ble_gatt_error *error,
+                            struct ble_gatt_attr *attr, void *arg)
+{
+    (void)arg;
+    if (error->status == 0 && attr) {
+        uint8_t data[128];
+        uint16_t len = OS_MBUF_PKTLEN(attr->om);
+        ESP_LOGI(BLE_TAG, "Device info uuid=0x%04x length=%u",
+                 device_info[device_info_index].uuid, len);
+        if (len <= sizeof(data) && os_mbuf_copydata(attr->om, 0, len, data) == 0)
+            ESP_LOG_BUFFER_HEX(BLE_TAG, data, len);
+    } else ESP_LOGW(BLE_TAG, "Device info read status=%d", error->status);
+    ++device_info_index;
+    read_next_device_info(conn);
+    return 0;
+}
+
+static void read_next_device_info(uint16_t conn)
+{
+    while (device_info_index < device_info_count) {
+        int rc = ble_gattc_read(conn, device_info[device_info_index].handle, device_info_read, NULL);
+        if (rc == 0) return;
+        ESP_LOGW(BLE_TAG, "Device info read could not start: %d", rc);
+        ++device_info_index;
+    }
+    ESP_LOGI(BLE_TAG, "Reading HID report map");
+    if (hid_map_handle) {
+        int rc = ble_gattc_read_long(conn, hid_map_handle, 0, hid_map_read, NULL);
+        if (rc == 0) return;
+        ESP_LOGW(BLE_TAG, "HID report map read could not start: %d", rc);
+    }
+    hid_inventory_index = 0;
+    inspect_hid_references(conn);
+}
+
+static int hid_reference_read(uint16_t conn, const struct ble_gatt_error *error,
+                              struct ble_gatt_attr *attr, void *arg)
+{
+    (void)arg;
+    if (error->status == 0 && attr && OS_MBUF_PKTLEN(attr->om) == 2) {
+        uint8_t data[2];
+        if (os_mbuf_copydata(attr->om, 0, sizeof(data), data) == 0)
+            ESP_LOGI(BLE_TAG, "HID reference value=%u report_id=%u report_type=%u",
+                     hid_inventory[hid_inventory_index].value, data[0], data[1]);
+    } else {
+        ESP_LOGW(BLE_TAG, "HID reference read status=%d", error->status);
+    }
+    ++hid_inventory_index;
+    inspect_hid_references(conn);
+    return 0;
+}
+
+static int hid_reference_found(uint16_t conn, const struct ble_gatt_error *error,
+                               uint16_t value, const struct ble_gatt_dsc *dsc, void *arg)
+{
+    (void)value; (void)arg;
+    if (error->status == 0) {
+        if (ble_uuid_u16(&dsc->uuid.u) == 0x2908)
+            hid_inventory[hid_inventory_index].reference = dsc->handle;
+    } else {
+        uint16_t reference = hid_inventory[hid_inventory_index].reference;
+        if (error->status != BLE_HS_EDONE)
+            ESP_LOGW(BLE_TAG, "HID descriptor discovery status=%d", error->status);
+        if (reference) {
+            int rc = ble_gattc_read(conn, reference, hid_reference_read, NULL);
+            if (rc == 0) return 0;
+            ESP_LOGW(BLE_TAG, "HID reference read could not start: %d", rc);
+        }
+        ++hid_inventory_index;
+        inspect_hid_references(conn);
+    }
+    return 0;
+}
+
+static void inspect_hid_references(uint16_t conn)
+{
+    while (hid_inventory_index < hid_inventory_count) {
+        unsigned i = hid_inventory_index;
+        if (hid_inventory[i].end > hid_inventory[i].value) {
+            int rc = ble_gattc_disc_all_dscs(conn, hid_inventory[i].value,
+                                             hid_inventory[i].end, hid_reference_found, NULL);
+            if (rc == 0) return;
+            ESP_LOGW(BLE_TAG, "HID descriptor discovery could not start: %d", rc);
+        }
+        ++hid_inventory_index;
+    }
+    ESP_LOGI(BLE_TAG, "HID report inventory complete; starting HID subscription");
+    discover_hid(conn);
+}
+
+static int hid_map_read(uint16_t conn, const struct ble_gatt_error *error,
+                        struct ble_gatt_attr *attr, void *arg)
+{
+    (void)arg;
+    if (error->status == 0 && attr) {
+        uint8_t data[256];
+        uint16_t len = OS_MBUF_PKTLEN(attr->om);
+        if (len <= sizeof(data) && os_mbuf_copydata(attr->om, 0, len, data) == 0) {
+            ESP_LOGI(BLE_TAG, "HID report map offset=%u length=%u", attr->offset, len);
+            ESP_LOG_BUFFER_HEX(BLE_TAG, data, len);
+        } else ESP_LOGW(BLE_TAG, "HID report map chunk too large: %u", len);
+    } else {
+        if (error->status != BLE_HS_EDONE)
+            ESP_LOGW(BLE_TAG, "HID report map read status=%d", error->status);
+        hid_inventory_index = 0;
+        inspect_hid_references(conn);
+    }
+    return 0;
+}
+
+static int gatt_characteristic_found(uint16_t conn, const struct ble_gatt_error *error,
+                                     const struct ble_gatt_chr *chr, void *arg)
+{
+    (void)arg;
+    if (error->status == 0) {
+        char uuid[BLE_UUID_STR_LEN];
+        ESP_LOGI(BLE_TAG, "GATT characteristic uuid=%s definition=%u value=%u properties=0x%02x",
+                 ble_uuid_to_str(&chr->uuid.u, uuid), chr->def_handle, chr->val_handle,
+                 chr->properties);
+        unsigned i = gatt_service_index;
+        if (gatt_services[i].start == device_info_start) {
+            uint16_t type = ble_uuid_u16(&chr->uuid.u);
+            if ((type == 0x2a29 || type == 0x2a24 || type == 0x2a26 ||
+                 type == 0x2a27 || type == 0x2a28 || type == 0x2a50) &&
+                device_info_count < sizeof(device_info) / sizeof(device_info[0])) {
+                device_info[device_info_count].uuid = type;
+                device_info[device_info_count++].handle = chr->val_handle;
+            }
+        }
+        if (gatt_services[i].start == service_start) {
+            if (hid_inventory_count && hid_inventory[hid_inventory_count - 1].end == service_end)
+                hid_inventory[hid_inventory_count - 1].end = chr->def_handle - 1;
+            uint16_t type = ble_uuid_u16(&chr->uuid.u);
+            if (type == 0x2a4b) hid_map_handle = chr->val_handle;
+            if (type == 0x2a4d && hid_inventory_count < sizeof(hid_inventory) / sizeof(hid_inventory[0])) {
+                hid_inventory[hid_inventory_count].value = chr->val_handle;
+                hid_inventory[hid_inventory_count].end = service_end;
+                hid_inventory[hid_inventory_count++].reference = 0;
+            }
+        }
+    } else if (error->status == BLE_HS_EDONE) {
+        ++gatt_service_index;
+        discover_next_gatt_service(conn);
+    } else {
+        ESP_LOGW(BLE_TAG, "GATT characteristic discovery failed: %d", error->status);
+        ++gatt_service_index;
+        discover_next_gatt_service(conn);
+    }
+    return 0;
+}
+
+static void discover_next_gatt_service(uint16_t conn)
+{
+    while (gatt_service_index < gatt_service_count) {
+        unsigned i = gatt_service_index;
+        ESP_LOGI(BLE_TAG, "GATT inspecting service start=%u end=%u",
+                 gatt_services[i].start, gatt_services[i].end);
+        int rc = ble_gattc_disc_all_chrs(conn, gatt_services[i].start,
+                                         gatt_services[i].end, gatt_characteristic_found, NULL);
+        if (rc == 0) return;
+        ESP_LOGW(BLE_TAG, "GATT characteristic discovery could not start: %d", rc);
+        ++gatt_service_index;
+    }
+    ESP_LOGI(BLE_TAG, "GATT inventory complete; checking ATVV service");
+    static const ble_uuid128_t atvv_uuid = BLE_UUID128_INIT(
+        0x64, 0xb6, 0x17, 0xf6, 0x01, 0xaf, 0x7d, 0xbc,
+        0x05, 0x4f, 0x21, 0x5a, 0x01, 0x00, 0x5e, 0xab);
+    int rc = ble_gattc_disc_svc_by_uuid(conn, &atvv_uuid.u, atvv_service_check, NULL);
+    if (rc == 0) return;
+    ESP_LOGW(BLE_TAG, "ATVV service query could not start: %d", rc);
+    device_info_index = 0;
+    read_next_device_info(conn);
+}
+
+static int gatt_service_found(uint16_t conn, const struct ble_gatt_error *error,
+                              const struct ble_gatt_svc *svc, void *arg)
+{
+    (void)arg;
+    if (error->status == 0) {
+        char uuid[BLE_UUID_STR_LEN];
+        ESP_LOGI(BLE_TAG, "GATT service uuid=%s start=%u end=%u",
+                 ble_uuid_to_str(&svc->uuid.u, uuid), svc->start_handle, svc->end_handle);
+        if (ble_uuid_u16(&svc->uuid.u) == 0x1812 && !service_start) {
+            service_start = svc->start_handle;
+            service_end = svc->end_handle;
+        }
+        if (ble_uuid_u16(&svc->uuid.u) == 0x180a) device_info_start = svc->start_handle;
+        if (gatt_service_count < sizeof(gatt_services) / sizeof(gatt_services[0])) {
+            gatt_services[gatt_service_count].start = svc->start_handle;
+            gatt_services[gatt_service_count++].end = svc->end_handle;
+        } else {
+            ESP_LOGW(BLE_TAG, "GATT service inventory full; characteristics will be skipped");
+        }
+    } else if (error->status == BLE_HS_EDONE) {
+        discover_next_gatt_service(conn);
+    } else {
+        ESP_LOGW(BLE_TAG, "GATT service discovery failed: %d; trying HID", error->status);
+        discover_hid(conn);
+    }
+    return 0;
+}
+
+static void discover_gatt(uint16_t conn)
+{
+    if (discovering) return;
+    discovering = true;
+    gatt_service_count = gatt_service_index = 0;
+    service_start = service_end = hid_map_handle = 0;
+    hid_inventory_count = hid_inventory_index = 0;
+    device_info_start = 0;
+    device_info_count = device_info_index = 0;
+    int rc = ble_gattc_disc_all_svcs(conn, gatt_service_found, NULL);
+    if (rc) {
+        ESP_LOGW(BLE_TAG, "GATT service discovery could not start: %d; trying HID", rc);
+        discover_hid(conn);
+    }
+}
 
 static int subscribe_done(uint16_t conn, const struct ble_gatt_error *error,
                           struct ble_gatt_attr *attr, void *arg)
@@ -135,8 +382,6 @@ static int service_found(uint16_t conn, const struct ble_gatt_error *error,
 
 static void discover_hid(uint16_t conn)
 {
-    if (discovering) return;
-    discovering = true;
     service_start = service_end = 0;
     report_count = report_index = 0;
     int rc = ble_gattc_disc_svc_by_uuid(conn, BLE_UUID16_DECLARE(0x1812), service_found, NULL);
@@ -163,12 +408,12 @@ static int scan_event(struct ble_gap_event *event, void *arg)
         } else {
             ESP_LOGI(BLE_TAG, "Connected; initiating pairing/encryption");
             int rc = ble_gap_security_initiate(event->connect.conn_handle);
-            if (rc) { ESP_LOGW(BLE_TAG, "Security could not start: %d; trying discovery", rc); discover_hid(event->connect.conn_handle); }
+            if (rc) { ESP_LOGW(BLE_TAG, "Security could not start: %d; trying discovery", rc); discover_gatt(event->connect.conn_handle); }
         }
         break;
     case BLE_GAP_EVENT_ENC_CHANGE:
         ESP_LOGI(BLE_TAG, "Encryption status=%d", event->enc_change.status);
-        discover_hid(event->enc_change.conn_handle);
+        discover_gatt(event->enc_change.conn_handle);
         break;
     case BLE_GAP_EVENT_PASSKEY_ACTION:
         ESP_LOGW(BLE_TAG, "Pairing requires user interaction (action=%d), which is not supported", event->passkey.params.action);
@@ -195,7 +440,8 @@ static int scan_event(struct ble_gap_event *event, void *arg)
                     case 0xf1: keys |= KEY_BACKSPACE; break;
                     case HID_KEY_VOLUME_UP: keys |= KEY_CTRL_Y; break;
                     case HID_KEY_VOLUME_DOWN: keys |= KEY_CTRL_Z; break;
-                    case 0x65: keys |= KEY_ALT_ENTER; break;
+                    case 0x4a: keys |= KEY_CTRL_C; break;
+                    case 0x65: keys |= KEY_CTRL_V; break;
                     default: break;
                     }
                 }
@@ -343,13 +589,14 @@ void app_main(void)
             if ((state & KEY_DOWN) && n < 6) keys[n++] = HID_KEY_ARROW_DOWN;
             if ((state & KEY_LEFT) && n < 6) keys[n++] = HID_KEY_ARROW_LEFT;
             if ((state & KEY_RIGHT) && n < 6) keys[n++] = HID_KEY_ARROW_RIGHT;
-            if ((state & (KEY_ENTER | KEY_ALT_ENTER)) && n < 6) keys[n++] = HID_KEY_ENTER;
+            if ((state & KEY_ENTER) && n < 6) keys[n++] = HID_KEY_ENTER;
             if ((state & KEY_ESCAPE) && n < 6) keys[n++] = HID_KEY_ESCAPE;
             if ((state & KEY_BACKSPACE) && n < 6) keys[n++] = HID_KEY_BACKSPACE;
             if ((state & KEY_CTRL_Y) && n < 6) keys[n++] = HID_KEY_Y;
             if ((state & KEY_CTRL_Z) && n < 6) keys[n++] = HID_KEY_Z;
-            uint8_t modifier = (state & (KEY_F5 | KEY_CTRL_Y | KEY_CTRL_Z)) ? KEYBOARD_MODIFIER_LEFTCTRL : 0;
-            if (state & KEY_ALT_ENTER) modifier |= KEYBOARD_MODIFIER_LEFTALT;
+            if ((state & KEY_CTRL_C) && n < 6) keys[n++] = HID_KEY_C;
+            if ((state & KEY_CTRL_V) && n < 6) keys[n++] = HID_KEY_V;
+            uint8_t modifier = (state & (KEY_F5 | KEY_CTRL_Y | KEY_CTRL_Z | KEY_CTRL_C | KEY_CTRL_V)) ? KEYBOARD_MODIFIER_LEFTCTRL : 0;
             bool sent = false;
             for (int i = 0; i < 100 && tud_mounted(); ++i) {
                 if (tud_hid_ready() && tud_hid_keyboard_report(REPORT_ID,
