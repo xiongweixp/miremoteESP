@@ -17,10 +17,12 @@
 #include "host/util/util.h"
 #include "host/ble_store.h"
 #include "setup.h"
+#include "usb_audio.h"
 
 #define BUTTON GPIO_NUM_0
 #define REPORT_ID 1
-#define CONFIG_DESC_LEN (TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN)
+#define MIC_DESC_LEN (TUD_AUDIO10_MIC_ONE_CH_DESC_LEN(1) - TUD_AUDIO10_DESC_FEATURE_UNIT_LEN(1))
+#define CONFIG_DESC_LEN (TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN + MIC_DESC_LEN)
 
 static const char *TAG = "hid_keyboard";
 static const char *BLE_TAG = "ble_scan";
@@ -53,6 +55,7 @@ static uint16_t device_info_start;
 static uint16_t gap_service_start;
 static uint16_t remote_keys;
 static QueueHandle_t key_events;
+static bool mtu_started;
 void ble_store_config_init(void);
 
 enum { KEY_F5 = 1, KEY_UP = 2, KEY_DOWN = 4, KEY_LEFT = 8, KEY_RIGHT = 16, KEY_ENTER = 32, KEY_ESCAPE = 64, KEY_BACKSPACE = 128, KEY_CTRL_Y = 256, KEY_CTRL_Z = 512, KEY_CTRL_V = 1024, KEY_CTRL_C = 2048 };
@@ -70,6 +73,13 @@ static void start_scan(void);
 static void next_report(uint16_t conn);
 static void discover_hid(uint16_t conn);
 static void feature_read_next(uint16_t conn);
+
+static bool is_feature_report(uint16_t handle)
+{
+    for (unsigned i = 0; i < hid_inventory_count; ++i)
+        if (hid_inventory[i].value == handle && hid_inventory[i].report_type == 3) return true;
+    return false;
+}
 
 static int feature_read_done(uint16_t conn, const struct ble_gatt_error *error,
                              struct ble_gatt_attr *attr, void *arg)
@@ -455,6 +465,27 @@ static void discover_gatt(uint16_t conn)
     }
 }
 
+static int mtu_exchanged(uint16_t conn, const struct ble_gatt_error *error,
+                         uint16_t mtu, void *arg)
+{
+    (void)arg;
+    ESP_LOGI(BLE_TAG, "ATT MTU exchange status=%d mtu=%u", error->status, mtu);
+    struct ble_gap_conn_desc desc;
+    if (ble_gap_conn_find(conn, &desc) == 0) discover_gatt(conn);
+    return 0;
+}
+
+static void start_mtu_exchange(uint16_t conn)
+{
+    if (mtu_started) return;
+    mtu_started = true;
+    int rc = ble_gattc_exchange_mtu(conn, mtu_exchanged, NULL);
+    if (rc) {
+        ESP_LOGW(BLE_TAG, "ATT MTU exchange could not start: %d", rc);
+        discover_gatt(conn);
+    }
+}
+
 static int subscribe_done(uint16_t conn, const struct ble_gatt_error *error,
                           struct ble_gatt_attr *attr, void *arg)
 {
@@ -590,7 +621,7 @@ static int scan_event(struct ble_gap_event *event, void *arg)
             else
                 setup_set_connected(&connecting_address);
             int rc = ble_gap_security_initiate(event->connect.conn_handle);
-            if (rc) { ESP_LOGW(BLE_TAG, "Security could not start: %d; trying discovery", rc); discover_gatt(event->connect.conn_handle); }
+            if (rc) { ESP_LOGW(BLE_TAG, "Security could not start: %d; trying discovery", rc); start_mtu_exchange(event->connect.conn_handle); }
             if (setup_active()) start_scan();
         }
         break;
@@ -601,7 +632,7 @@ static int scan_event(struct ble_gap_event *event, void *arg)
             if (ble_gap_conn_find(event->enc_change.conn_handle, &desc) == 0 && desc.sec_state.bonded)
                 setup_mark_bonded();
         }
-        discover_gatt(event->enc_change.conn_handle);
+        start_mtu_exchange(event->enc_change.conn_handle);
         break;
     case BLE_GAP_EVENT_PASSKEY_ACTION:
         ESP_LOGW(BLE_TAG, "Pairing requires user interaction (action=%d), which is not supported", event->passkey.params.action);
@@ -611,6 +642,10 @@ static int scan_event(struct ble_gap_event *event, void *arg)
         uint8_t data[256];
         uint16_t copied = len < sizeof(data) ? len : sizeof(data);
         if (os_mbuf_copydata(event->notify_rx.om, 0, copied, data) == 0) {
+            if (len >= 20 && is_feature_report(event->notify_rx.attr_handle)) {
+                usb_audio_submit(data, len);
+                break;
+            }
             ESP_LOGI(BLE_TAG, "HID report handle=%u length=%u%s", event->notify_rx.attr_handle, len,
                      copied < len ? " (truncated)" : "");
             ESP_LOG_BUFFER_HEX(BLE_TAG, data, copied);
@@ -637,7 +672,7 @@ static int scan_event(struct ble_gap_event *event, void *arg)
                 if (voice_pressed != pressed) {
                     voice_pressed = pressed;
                     ESP_LOGI(BLE_TAG, "Voice key state=%u", voice_pressed);
-                    request_feature_sweep(event->notify_rx.conn_handle);
+                    if (!pressed) usb_audio_stop();
                 }
                 forward_key_state(keys);
             }
@@ -650,7 +685,9 @@ static int scan_event(struct ble_gap_event *event, void *arg)
         setup_set_disconnected();
         feature_ready = feature_active = feature_pending = voice_pressed = false;
         feature_conn = BLE_HS_CONN_HANDLE_NONE;
+        usb_audio_stop();
         keyboard_handle = 0;
+        mtu_started = false;
         forward_key_state(0);
         discovering = false;
         start_scan();
@@ -701,13 +738,38 @@ static void ble_host_task(void *arg)
 static const uint8_t report_desc[] = {
     TUD_HID_REPORT_DESC_KEYBOARD(HID_REPORT_ID(REPORT_ID))
 };
+/* Change the USB serial when the composite device identity needs re-enumeration. */
 static const char *string_desc[] = {
-    (const char[]){0x09, 0x04}, "ESP32-S3", "HID Keyboard Test", "001", "Keyboard"
+    (const char[]){0x09, 0x04}, "ESP32-S3", "Xiaomi Voice Remote", "002", "Keyboard", "Xiaomi Voice Remote"
 };
+
+uint16_t const *__real_tud_descriptor_string_cb(uint8_t index, uint16_t langid);
+
+uint16_t const *__wrap_tud_descriptor_string_cb(uint8_t index, uint16_t langid)
+{
+    static const uint16_t name[] = {
+        (TUSB_DESC_STRING << 8) | 20,
+        0x5c0f, 0x7c73, 0x84dd, 0x7259, 0x8bed, 0x97f3, 0x9065, 0x63a7, 0x5668
+    };
+    if (index == 2 || index == 5) return name;
+    return __real_tud_descriptor_string_cb(index, langid);
+}
+
 static const uint8_t config_desc[] = {
-    TUD_CONFIG_DESCRIPTOR(1, 1, 0, CONFIG_DESC_LEN, 0, 100),
+    TUD_CONFIG_DESCRIPTOR(1, 3, 0, CONFIG_DESC_LEN, 0, 100),
     TUD_HID_DESCRIPTOR(0, 4, HID_ITF_PROTOCOL_NONE, sizeof(report_desc), 0x81, 16, 10),
+    TUD_AUDIO10_DESC_STD_AC(1, 0, 5),
+    TUD_AUDIO10_DESC_CS_AC(0x0100, TUD_AUDIO10_DESC_INPUT_TERM_LEN + TUD_AUDIO10_DESC_OUTPUT_TERM_LEN, 2),
+    TUD_AUDIO10_DESC_INPUT_TERM(1, AUDIO_TERM_TYPE_IN_GENERIC_MIC, 0, 1, 0, 0, 5),
+    TUD_AUDIO10_DESC_OUTPUT_TERM(3, AUDIO_TERM_TYPE_USB_STREAMING, 0, 1, 0),
+    TUD_AUDIO10_DESC_STD_AS_INT(2, 0, 0, 0),
+    TUD_AUDIO10_DESC_STD_AS_INT(2, 1, 1, 0),
+    TUD_AUDIO10_DESC_CS_AS_INT(3, 1, AUDIO10_DATA_FORMAT_TYPE_I_PCM),
+    TUD_AUDIO10_DESC_TYPE_I_FORMAT(1, 2, 16, 16000),
+    TUD_AUDIO10_DESC_STD_AS_ISO_EP(0x82, TUSB_XFER_ISOCHRONOUS | TUSB_ISO_EP_ATT_ASYNCHRONOUS, 32, 1, 0),
+    TUD_AUDIO10_DESC_CS_AS_ISO_EP(0, AUDIO10_CS_AS_ISO_DATA_EP_LOCK_DELAY_UNIT_MILLISEC, 1),
 };
+_Static_assert(sizeof(config_desc) == CONFIG_DESC_LEN, "USB descriptor length mismatch");
 
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance)
 {
@@ -747,6 +809,7 @@ void app_main(void)
     ESP_LOGW(TAG, "Reset reason: %s (%d)", reason, (int)reset_reason);
     key_events = xQueueCreate(32, sizeof(uint16_t));
     assert(key_events != NULL);
+    usb_audio_init();
     ESP_ERROR_CHECK(nvs_flash_init());
     setup_load_target(target_address, &target_addr_type, &target_has_type);
     ESP_ERROR_CHECK(nimble_port_init());

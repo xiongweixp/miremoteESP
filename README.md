@@ -38,6 +38,8 @@ USB COM 接口用于烧录和日志；另外用支持数据的 USB 线将开发�
 
 设备根据 HID Report Map 和 Report Reference 自动识别标准 8 字节键盘输入报告；无法识别或存在多个匹配报告时会记录警告。F5 按下和松开会转换为 USB 键盘左 Ctrl+F20 的按下和松开；`52`、`51`、`50`、`4f` 分别转发为上、下、左、右方向键，`28` 转发为 Enter，`66`（标准 HID Power 键）转发为 Esc，`f1` 转发为 Backspace，`80` 和 `81` 分别转发为左 Ctrl+Y 和左 Ctrl+Z，`4a` 转发为左 Ctrl+C，`65`（Menu）转发为左 Ctrl+V。蓝牙断开时会释放这些按键。
 
+原生 USB 接口同时提供 USB Audio 1.0 麦克风，格式为 16 kHz、16 位单声道。电脑需选择该麦克风并打开录音；按住遥控器语音键时，设备接收并解码 60 字节 mSBC 包，没有语音时输出静音。BLE 连接会协商较大的 ATT MTU；请检查日志中的 `ATT MTU exchange`，需要至少 63 才能接收完整的 60 字节通知。当前语音格式针对已验证的遥控器，其他遥控器可能需要适配。mSBC 解码器来自 BlueZ SBC 2.1，其许可证见 `main/sbc/COPYING.LIB`。
+
 若 HID 接口连接 Windows，可直接在 Windows 的文本编辑器中验证，不需要将 HID 设备附加给 WSL。若电脑未识别键盘，请检查数据线和原生 USB 接口；USB COM 接口一般不能用于 HID。
 
 ESP-IDF 的子模块应使用主仓库指定的版本。若构建提示子模块缺失或版本不匹配，请先处理 ESP-IDF 安装，不要忽略报错。
