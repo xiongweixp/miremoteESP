@@ -21,7 +21,6 @@
 #define BUTTON GPIO_NUM_0
 #define REPORT_ID 1
 #define CONFIG_DESC_LEN (TUD_CONFIG_DESC_LEN + TUD_HID_DESC_LEN)
-#define REMOTE_KEYBOARD_HANDLE 47
 
 static const char *TAG = "hid_keyboard";
 static const char *BLE_TAG = "ble_scan";
@@ -43,6 +42,11 @@ static unsigned feature_index;
 static bool feature_ready, feature_active, feature_pending, voice_pressed;
 static uint16_t feature_conn = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t hid_map_handle;
+static uint8_t hid_map[2048];
+static size_t hid_map_len;
+static bool hid_map_valid;
+static bool keyboard_report_ids[256];
+static uint16_t keyboard_handle;
 static struct { uint16_t uuid, handle; } device_info[8];
 static unsigned device_info_count, device_info_index;
 static uint16_t device_info_start;
@@ -182,6 +186,62 @@ static void read_next_device_info(uint16_t conn)
     inspect_hid_references(conn);
 }
 
+/* Accept the standard eight-byte keyboard layout used by the forwarding code. */
+static void identify_keyboard_reports(void)
+{
+    struct globals { uint32_t page, size, count, id; } g = {0}, stack[8];
+    uint32_t bits[256] = {0};
+    bool modifiers[256] = {0}, keys[256] = {0};
+    unsigned depth = 0;
+    uint32_t usage = 0, usage_min = 0, usage_max = 0;
+    for (size_t pos = 0; pos < hid_map_len;) {
+        uint8_t prefix = hid_map[pos++];
+        if (prefix == 0xfe) {
+            if (pos + 2 > hid_map_len) return;
+            size_t len = hid_map[pos];
+            pos += 2;
+            if (len > hid_map_len - pos) return;
+            pos += len;
+            continue;
+        }
+        unsigned size = prefix & 3;
+        if (size == 3) size = 4;
+        if (size > hid_map_len - pos) return;
+        uint32_t value = 0;
+        for (unsigned i = 0; i < size; ++i) value |= (uint32_t)hid_map[pos++] << (8 * i);
+        unsigned type = (prefix >> 2) & 3, tag = prefix >> 4;
+        if (type == 1) {
+            switch (tag) {
+            case 0: g.page = value; break;
+            case 7: g.size = value; break;
+            case 8: if (!value || value > 255) return; g.id = value; break;
+            case 9: g.count = value; break;
+            case 10: if (depth == 8) return; stack[depth++] = g; break;
+            case 11: if (!depth) return; g = stack[--depth]; break;
+            }
+        } else if (type == 2) {
+            if (tag == 0) usage = value;
+            else if (tag == 1) usage_min = value;
+            else if (tag == 2) usage_max = value;
+        } else if (type == 0) {
+            if (tag == 8) {
+                if (g.size > 65535 || g.count > 65535 || g.size * g.count > 65535 ||
+                    bits[g.id] + g.size * g.count > 65535) return;
+                if (g.page == 7 && bits[g.id] == 0 && g.size == 1 && g.count == 8 &&
+                    (value & 3) == 2 && usage_min == 0xe0 && usage_max == 0xe7)
+                    modifiers[g.id] = true;
+                if (g.page == 7 && bits[g.id] == 16 && g.size == 8 && g.count == 6 &&
+                    (value & 3) == 0 && (usage_min || usage_max || usage))
+                    keys[g.id] = true;
+                bits[g.id] += g.size * g.count;
+            }
+            usage = usage_min = usage_max = 0;
+        }
+    }
+    for (unsigned i = 0; i < 256; ++i)
+        keyboard_report_ids[i] = modifiers[i] && keys[i] && bits[i] == 64;
+}
+
 static int hid_reference_read(uint16_t conn, const struct ble_gatt_error *error,
                               struct ble_gatt_attr *attr, void *arg)
 {
@@ -237,6 +297,19 @@ static void inspect_hid_references(uint16_t conn)
         ++hid_inventory_index;
     }
     ESP_LOGI(BLE_TAG, "HID report inventory complete; starting HID subscription");
+    for (unsigned i = 0; i < hid_inventory_count; ++i) {
+        if (hid_inventory[i].report_type == 1 && keyboard_report_ids[hid_inventory[i].report_id]) {
+            if (keyboard_handle) {
+                ESP_LOGW(BLE_TAG, "Multiple standard keyboard reports; forwarding disabled");
+                keyboard_handle = 0;
+                break;
+            }
+            keyboard_handle = hid_inventory[i].value;
+            ESP_LOGI(BLE_TAG, "Standard keyboard input handle=%u report_id=%u",
+                     keyboard_handle, hid_inventory[i].report_id);
+        }
+    }
+    if (!keyboard_handle) ESP_LOGW(BLE_TAG, "No unambiguous standard keyboard input report found");
     discover_hid(conn);
 }
 
@@ -250,10 +323,17 @@ static int hid_map_read(uint16_t conn, const struct ble_gatt_error *error,
         if (len <= sizeof(data) && os_mbuf_copydata(attr->om, 0, len, data) == 0) {
             ESP_LOGI(BLE_TAG, "HID report map offset=%u length=%u", attr->offset, len);
             ESP_LOG_BUFFER_HEX(BLE_TAG, data, len);
-        } else ESP_LOGW(BLE_TAG, "HID report map chunk too large: %u", len);
+            if (attr->offset != hid_map_len || len > sizeof(hid_map) - hid_map_len)
+                hid_map_valid = false;
+            else if (hid_map_valid) {
+                memcpy(hid_map + hid_map_len, data, len);
+                hid_map_len += len;
+            }
+        } else { hid_map_valid = false; ESP_LOGW(BLE_TAG, "HID report map chunk too large: %u", len); }
     } else {
         if (error->status != BLE_HS_EDONE)
             ESP_LOGW(BLE_TAG, "HID report map read status=%d", error->status);
+        if (error->status == BLE_HS_EDONE && hid_map_valid) identify_keyboard_reports();
         hid_inventory_index = 0;
         inspect_hid_references(conn);
     }
@@ -361,6 +441,10 @@ static void discover_gatt(uint16_t conn)
     discovering = true;
     gatt_service_count = gatt_service_index = 0;
     service_start = service_end = hid_map_handle = 0;
+    keyboard_handle = 0;
+    hid_map_len = 0;
+    hid_map_valid = true;
+    memset(keyboard_report_ids, 0, sizeof(keyboard_report_ids));
     hid_inventory_count = hid_inventory_index = 0;
     device_info_start = gap_service_start = 0;
     device_info_count = device_info_index = 0;
@@ -530,7 +614,7 @@ static int scan_event(struct ble_gap_event *event, void *arg)
             ESP_LOGI(BLE_TAG, "HID report handle=%u length=%u%s", event->notify_rx.attr_handle, len,
                      copied < len ? " (truncated)" : "");
             ESP_LOG_BUFFER_HEX(BLE_TAG, data, copied);
-            if (event->notify_rx.attr_handle == REMOTE_KEYBOARD_HANDLE && len == 8) {
+            if (keyboard_handle && event->notify_rx.attr_handle == keyboard_handle && len == 8) {
                 uint16_t keys = 0;
                 for (unsigned i = 2; i < 8; ++i) {
                     switch (data[i]) {
@@ -566,6 +650,7 @@ static int scan_event(struct ble_gap_event *event, void *arg)
         setup_set_disconnected();
         feature_ready = feature_active = feature_pending = voice_pressed = false;
         feature_conn = BLE_HS_CONN_HANDLE_NONE;
+        keyboard_handle = 0;
         forward_key_state(0);
         discovering = false;
         start_scan();
