@@ -34,7 +34,7 @@ static uint16_t remote_keys;
 static QueueHandle_t key_events;
 void ble_store_config_init(void);
 
-enum { KEY_F5 = 1, KEY_UP = 2, KEY_DOWN = 4, KEY_LEFT = 8, KEY_RIGHT = 16, KEY_ENTER = 32, KEY_ESCAPE = 64, KEY_BACKSPACE = 128, KEY_CTRL_Y = 256, KEY_CTRL_Z = 512 };
+enum { KEY_F5 = 1, KEY_UP = 2, KEY_DOWN = 4, KEY_LEFT = 8, KEY_RIGHT = 16, KEY_ENTER = 32, KEY_ESCAPE = 64, KEY_BACKSPACE = 128, KEY_CTRL_Y = 256, KEY_CTRL_Z = 512, KEY_ALT_ENTER = 1024 };
 
 static void forward_key_state(uint16_t keys)
 {
@@ -195,6 +195,7 @@ static int scan_event(struct ble_gap_event *event, void *arg)
                     case 0xf1: keys |= KEY_BACKSPACE; break;
                     case HID_KEY_VOLUME_UP: keys |= KEY_CTRL_Y; break;
                     case HID_KEY_VOLUME_DOWN: keys |= KEY_CTRL_Z; break;
+                    case 0x65: keys |= KEY_ALT_ENTER; break;
                     default: break;
                     }
                 }
@@ -337,20 +338,22 @@ void app_main(void)
         while (xQueueReceive(key_events, &state, 0) == pdTRUE) {
             uint8_t keys[6] = {0};
             unsigned n = 0;
-            if (state & KEY_F5) keys[n++] = HID_KEY_F20;
-            if (state & KEY_UP) keys[n++] = HID_KEY_ARROW_UP;
-            if (state & KEY_DOWN) keys[n++] = HID_KEY_ARROW_DOWN;
-            if (state & KEY_LEFT) keys[n++] = HID_KEY_ARROW_LEFT;
-            if (state & KEY_RIGHT) keys[n++] = HID_KEY_ARROW_RIGHT;
-            if (state & KEY_ENTER) keys[n++] = HID_KEY_ENTER;
-            if (state & KEY_ESCAPE) keys[n++] = HID_KEY_ESCAPE;
-            if (state & KEY_BACKSPACE) keys[n++] = HID_KEY_BACKSPACE;
-            if (state & KEY_CTRL_Y) keys[n++] = HID_KEY_Y;
-            if (state & KEY_CTRL_Z) keys[n++] = HID_KEY_Z;
+            if ((state & KEY_F5) && n < 6) keys[n++] = HID_KEY_F20;
+            if ((state & KEY_UP) && n < 6) keys[n++] = HID_KEY_ARROW_UP;
+            if ((state & KEY_DOWN) && n < 6) keys[n++] = HID_KEY_ARROW_DOWN;
+            if ((state & KEY_LEFT) && n < 6) keys[n++] = HID_KEY_ARROW_LEFT;
+            if ((state & KEY_RIGHT) && n < 6) keys[n++] = HID_KEY_ARROW_RIGHT;
+            if ((state & (KEY_ENTER | KEY_ALT_ENTER)) && n < 6) keys[n++] = HID_KEY_ENTER;
+            if ((state & KEY_ESCAPE) && n < 6) keys[n++] = HID_KEY_ESCAPE;
+            if ((state & KEY_BACKSPACE) && n < 6) keys[n++] = HID_KEY_BACKSPACE;
+            if ((state & KEY_CTRL_Y) && n < 6) keys[n++] = HID_KEY_Y;
+            if ((state & KEY_CTRL_Z) && n < 6) keys[n++] = HID_KEY_Z;
+            uint8_t modifier = (state & (KEY_F5 | KEY_CTRL_Y | KEY_CTRL_Z)) ? KEYBOARD_MODIFIER_LEFTCTRL : 0;
+            if (state & KEY_ALT_ENTER) modifier |= KEYBOARD_MODIFIER_LEFTALT;
             bool sent = false;
             for (int i = 0; i < 100 && tud_mounted(); ++i) {
                 if (tud_hid_ready() && tud_hid_keyboard_report(REPORT_ID,
-                        (state & (KEY_F5 | KEY_CTRL_Y | KEY_CTRL_Z)) ? KEYBOARD_MODIFIER_LEFTCTRL : 0, keys)) {
+                        modifier, keys)) {
                     sent = true;
                     break;
                 }
