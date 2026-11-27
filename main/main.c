@@ -4,6 +4,7 @@
 #include <string.h>
 #include "driver/gpio.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -14,6 +15,8 @@
 #include "nimble/nimble_port_freertos.h"
 #include "host/ble_hs.h"
 #include "host/util/util.h"
+#include "host/ble_store.h"
+#include "setup.h"
 
 #define BUTTON GPIO_NUM_0
 #define REPORT_ID 1
@@ -24,7 +27,9 @@ static const char *TAG = "hid_keyboard";
 static const char *BLE_TAG = "ble_scan";
 
 /* BLE addresses are stored least-significant byte first by NimBLE. */
-static const uint8_t target_address[] = {0x39, 0x1f, 0x52, 0x29, 0xeb, 0x08};
+static uint8_t target_address[6];
+static uint8_t target_addr_type;
+static bool target_has_type;
 static uint8_t own_addr_type;
 static uint16_t service_start, service_end;
 static struct { uint16_t value, end, cccd; } reports[16];
@@ -32,12 +37,16 @@ static unsigned report_count, report_index;
 static bool discovering;
 static struct { uint16_t start, end; } gatt_services[32];
 static unsigned gatt_service_count, gatt_service_index;
-static struct { uint16_t value, end, reference; } hid_inventory[40];
+static struct { uint16_t value, end, reference; uint8_t report_id, report_type; } hid_inventory[40];
 static unsigned hid_inventory_count, hid_inventory_index;
+static unsigned feature_index;
+static bool feature_ready, feature_active, feature_pending, voice_pressed;
+static uint16_t feature_conn = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t hid_map_handle;
 static struct { uint16_t uuid, handle; } device_info[8];
 static unsigned device_info_count, device_info_index;
 static uint16_t device_info_start;
+static uint16_t gap_service_start;
 static uint16_t remote_keys;
 static QueueHandle_t key_events;
 void ble_store_config_init(void);
@@ -56,6 +65,64 @@ static void forward_key_state(uint16_t keys)
 static void start_scan(void);
 static void next_report(uint16_t conn);
 static void discover_hid(uint16_t conn);
+static void feature_read_next(uint16_t conn);
+
+static int feature_read_done(uint16_t conn, const struct ble_gatt_error *error,
+                             struct ble_gatt_attr *attr, void *arg)
+{
+    (void)arg;
+    if (!feature_ready || conn != feature_conn) return 0;
+    unsigned i = feature_index;
+    if (error->status == 0 && attr) {
+        uint8_t data[256];
+        uint16_t len = OS_MBUF_PKTLEN(attr->om);
+        ESP_LOGI(BLE_TAG, "Feature sample handle=%u id=%u voice=%u length=%u (single read)",
+                 hid_inventory[i].value, hid_inventory[i].report_id, voice_pressed, len);
+        if (len <= sizeof(data) && os_mbuf_copydata(attr->om, 0, len, data) == 0) {
+            ESP_LOG_BUFFER_HEX(BLE_TAG, data, len);
+        }
+        else ESP_LOGW(BLE_TAG, "Feature sample could not be copied");
+    } else {
+        ESP_LOGW(BLE_TAG, "Feature sample handle=%u id=%u voice=%u status=%d",
+                 hid_inventory[i].value, hid_inventory[i].report_id, voice_pressed, error->status);
+    }
+    ++feature_index;
+    feature_read_next(conn);
+    return 0;
+}
+
+static void feature_read_next(uint16_t conn)
+{
+    if (!feature_ready) { feature_active = false; return; }
+    while (feature_index < hid_inventory_count) {
+        if (hid_inventory[feature_index].report_type == 3) {
+            int rc = ble_gattc_read(conn, hid_inventory[feature_index].value, feature_read_done, NULL);
+            if (rc == 0) return;
+            ESP_LOGW(BLE_TAG, "Feature read could not start handle=%u status=%d",
+                     hid_inventory[feature_index].value, rc);
+        }
+        ++feature_index;
+    }
+    ESP_LOGI(BLE_TAG, "Feature sweep complete voice=%u", voice_pressed);
+    feature_active = false;
+    if (feature_pending) {
+        feature_pending = false;
+        feature_active = true;
+        feature_index = 0;
+        ESP_LOGI(BLE_TAG, "Feature sweep starting voice=%u", voice_pressed);
+        feature_read_next(conn);
+    }
+}
+
+static void request_feature_sweep(uint16_t conn)
+{
+    if (!feature_ready) return;
+    if (feature_active) { feature_pending = true; return; }
+    feature_active = true;
+    feature_index = 0;
+    ESP_LOGI(BLE_TAG, "Feature sweep starting voice=%u", voice_pressed);
+    feature_read_next(conn);
+}
 
 static void discover_next_gatt_service(uint16_t conn);
 static void inspect_hid_references(uint16_t conn);
@@ -86,8 +153,11 @@ static int device_info_read(uint16_t conn, const struct ble_gatt_error *error,
         uint16_t len = OS_MBUF_PKTLEN(attr->om);
         ESP_LOGI(BLE_TAG, "Device info uuid=0x%04x length=%u",
                  device_info[device_info_index].uuid, len);
-        if (len <= sizeof(data) && os_mbuf_copydata(attr->om, 0, len, data) == 0)
+        if (len <= sizeof(data) && os_mbuf_copydata(attr->om, 0, len, data) == 0) {
             ESP_LOG_BUFFER_HEX(BLE_TAG, data, len);
+            if (device_info[device_info_index].uuid == 0x2a00)
+                setup_set_connected_name(data, len);
+        }
     } else ESP_LOGW(BLE_TAG, "Device info read status=%d", error->status);
     ++device_info_index;
     read_next_device_info(conn);
@@ -118,9 +188,12 @@ static int hid_reference_read(uint16_t conn, const struct ble_gatt_error *error,
     (void)arg;
     if (error->status == 0 && attr && OS_MBUF_PKTLEN(attr->om) == 2) {
         uint8_t data[2];
-        if (os_mbuf_copydata(attr->om, 0, sizeof(data), data) == 0)
+        if (os_mbuf_copydata(attr->om, 0, sizeof(data), data) == 0) {
+            hid_inventory[hid_inventory_index].report_id = data[0];
+            hid_inventory[hid_inventory_index].report_type = data[1];
             ESP_LOGI(BLE_TAG, "HID reference value=%u report_id=%u report_type=%u",
                      hid_inventory[hid_inventory_index].value, data[0], data[1]);
+        }
     } else {
         ESP_LOGW(BLE_TAG, "HID reference read status=%d", error->status);
     }
@@ -197,9 +270,9 @@ static int gatt_characteristic_found(uint16_t conn, const struct ble_gatt_error 
                  ble_uuid_to_str(&chr->uuid.u, uuid), chr->def_handle, chr->val_handle,
                  chr->properties);
         unsigned i = gatt_service_index;
-        if (gatt_services[i].start == device_info_start) {
+        if (gatt_services[i].start == device_info_start || gatt_services[i].start == gap_service_start) {
             uint16_t type = ble_uuid_u16(&chr->uuid.u);
-            if ((type == 0x2a29 || type == 0x2a24 || type == 0x2a26 ||
+            if ((type == 0x2a00 || type == 0x2a29 || type == 0x2a24 || type == 0x2a26 ||
                  type == 0x2a27 || type == 0x2a28 || type == 0x2a50) &&
                 device_info_count < sizeof(device_info) / sizeof(device_info[0])) {
                 device_info[device_info_count].uuid = type;
@@ -214,6 +287,8 @@ static int gatt_characteristic_found(uint16_t conn, const struct ble_gatt_error 
             if (type == 0x2a4d && hid_inventory_count < sizeof(hid_inventory) / sizeof(hid_inventory[0])) {
                 hid_inventory[hid_inventory_count].value = chr->val_handle;
                 hid_inventory[hid_inventory_count].end = service_end;
+                hid_inventory[hid_inventory_count].report_id = 0;
+                hid_inventory[hid_inventory_count].report_type = 0;
                 hid_inventory[hid_inventory_count++].reference = 0;
             }
         }
@@ -264,6 +339,7 @@ static int gatt_service_found(uint16_t conn, const struct ble_gatt_error *error,
             service_end = svc->end_handle;
         }
         if (ble_uuid_u16(&svc->uuid.u) == 0x180a) device_info_start = svc->start_handle;
+        if (ble_uuid_u16(&svc->uuid.u) == 0x1800) gap_service_start = svc->start_handle;
         if (gatt_service_count < sizeof(gatt_services) / sizeof(gatt_services[0])) {
             gatt_services[gatt_service_count].start = svc->start_handle;
             gatt_services[gatt_service_count++].end = svc->end_handle;
@@ -286,7 +362,7 @@ static void discover_gatt(uint16_t conn)
     gatt_service_count = gatt_service_index = 0;
     service_start = service_end = hid_map_handle = 0;
     hid_inventory_count = hid_inventory_index = 0;
-    device_info_start = 0;
+    device_info_start = gap_service_start = 0;
     device_info_count = device_info_index = 0;
     int rc = ble_gattc_disc_all_svcs(conn, gatt_service_found, NULL);
     if (rc) {
@@ -338,6 +414,9 @@ static void next_report(uint16_t conn)
         ++report_index;
     }
     ESP_LOGI(BLE_TAG, "HID discovery complete; press a button and inspect report bytes");
+    feature_conn = conn;
+    feature_ready = true;
+    request_feature_sweep(conn);
 }
 
 static int characteristic_found(uint16_t conn, const struct ble_gatt_error *error,
@@ -390,11 +469,20 @@ static void discover_hid(uint16_t conn)
 
 static int scan_event(struct ble_gap_event *event, void *arg)
 {
+    static bool remote_connected;
+    static ble_addr_t connecting_address;
     (void)arg;
     switch (event->type) {
     case BLE_GAP_EVENT_DISC: {
         const struct ble_gap_disc_desc *disc = &event->disc;
+        if (setup_active()) setup_record_device(disc);
+        if (remote_connected) break;
+        if (setup_target_forgotten()) break;
+        if (!target_has_type) break;
         if (memcmp(disc->addr.val, target_address, sizeof(target_address)) != 0) break;
+        if (disc->addr.type != target_addr_type) break;
+        connecting_address = disc->addr;
+        setup_record_target_name(disc);
         ESP_LOGI(BLE_TAG, "Target found, address type=%u RSSI=%d; connecting", disc->addr.type, disc->rssi);
         int rc = ble_gap_disc_cancel();
         if (rc == 0) rc = ble_gap_connect(own_addr_type, &disc->addr, 30000, NULL, scan_event, NULL);
@@ -406,13 +494,29 @@ static int scan_event(struct ble_gap_event *event, void *arg)
             ESP_LOGW(BLE_TAG, "Connection failed: %d", event->connect.status);
             start_scan();
         } else {
+            if (setup_target_forgotten()) {
+                ble_gap_terminate(event->connect.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+                break;
+            }
             ESP_LOGI(BLE_TAG, "Connected; initiating pairing/encryption");
+            remote_connected = true;
+            struct ble_gap_conn_desc desc;
+            if (ble_gap_conn_find(event->connect.conn_handle, &desc) == 0)
+                setup_set_connected(&desc.peer_ota_addr);
+            else
+                setup_set_connected(&connecting_address);
             int rc = ble_gap_security_initiate(event->connect.conn_handle);
             if (rc) { ESP_LOGW(BLE_TAG, "Security could not start: %d; trying discovery", rc); discover_gatt(event->connect.conn_handle); }
+            if (setup_active()) start_scan();
         }
         break;
     case BLE_GAP_EVENT_ENC_CHANGE:
         ESP_LOGI(BLE_TAG, "Encryption status=%d", event->enc_change.status);
+        if (event->enc_change.status == 0) {
+            struct ble_gap_conn_desc desc;
+            if (ble_gap_conn_find(event->enc_change.conn_handle, &desc) == 0 && desc.sec_state.bonded)
+                setup_mark_bonded();
+        }
         discover_gatt(event->enc_change.conn_handle);
         break;
     case BLE_GAP_EVENT_PASSKEY_ACTION:
@@ -445,6 +549,12 @@ static int scan_event(struct ble_gap_event *event, void *arg)
                     default: break;
                     }
                 }
+                bool pressed = (keys & KEY_F5) != 0;
+                if (voice_pressed != pressed) {
+                    voice_pressed = pressed;
+                    ESP_LOGI(BLE_TAG, "Voice key state=%u", voice_pressed);
+                    request_feature_sweep(event->notify_rx.conn_handle);
+                }
                 forward_key_state(keys);
             }
         }
@@ -452,6 +562,10 @@ static int scan_event(struct ble_gap_event *event, void *arg)
     }
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGW(BLE_TAG, "Disconnected: reason=%d; scanning again", event->disconnect.reason);
+        remote_connected = false;
+        setup_set_disconnected();
+        feature_ready = feature_active = feature_pending = voice_pressed = false;
+        feature_conn = BLE_HS_CONN_HANDLE_NONE;
         forward_key_state(0);
         discovering = false;
         start_scan();
@@ -463,15 +577,30 @@ static int scan_event(struct ble_gap_event *event, void *arg)
 
 static void start_scan(void)
 {
+    if (setup_unpairing()) return;
+    if (!target_has_type && !setup_active()) {
+        ESP_LOGI(BLE_TAG, "No remote configured; press BOOT to select one");
+        return;
+    }
     struct ble_gap_disc_params params = {0};
     params.filter_duplicates = 1;
+    if (setup_active()) {
+        params.itvl = 0x80;
+        params.window = 0x20;
+        params.filter_duplicates = 0;
+    }
     int rc = ble_gap_disc(own_addr_type, BLE_HS_FOREVER, &params, scan_event, NULL);
     if (rc) ESP_LOGE(BLE_TAG, "Could not start scan: %d", rc);
-    else ESP_LOGI(BLE_TAG, "Scanning for 08:EB:29:52:1F:39");
+    else ESP_LOGI(BLE_TAG, "Scanning for configured remote");
 }
 
 static void ble_sync(void)
 {
+    ble_addr_t peers[16]; int count = 0;
+    if (target_has_type && ble_store_util_bonded_peers(peers, &count, 16) == 0)
+        for (int i = 0; i < count; ++i)
+            if (memcmp(peers[i].val, target_address, sizeof(target_address)) == 0)
+                setup_restore_bonded(&peers[i]);
     int rc = ble_hs_util_ensure_addr(0);
     if (rc == 0) rc = ble_hs_id_infer_auto(0, &own_addr_type);
     if (rc) ESP_LOGE(BLE_TAG, "Could not determine BLE address: %d", rc);
@@ -514,39 +643,27 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
     (void)instance; (void)report_id; (void)type; (void)buffer; (void)len;
 }
 
-static bool send_report(uint8_t modifier, uint8_t key)
-{
-    for (int i = 0; i < 100; ++i) {
-        if (!tud_mounted()) return false;
-        if (tud_hid_ready()) {
-            uint8_t keys[6] = {key};
-            if (tud_hid_keyboard_report(REPORT_ID, modifier, keys)) return true;
-        }
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
-    return false;
-}
-
-static void send_test(void)
-{
-    static const uint8_t keys[] = {
-        HID_KEY_H, HID_KEY_E, HID_KEY_L, HID_KEY_L, HID_KEY_O,
-        HID_KEY_SPACE, HID_KEY_E, HID_KEY_S, HID_KEY_P, HID_KEY_ENTER
-    };
-    for (unsigned i = 0; i < sizeof(keys); ++i) {
-        if (!send_report(0, keys[i]) || !send_report(0, 0)) {
-            ESP_LOGW(TAG, "USB keyboard unavailable; message stopped");
-            return;
-        }
-    }
-    ESP_LOGI(TAG, "Sent keyboard test");
-}
-
 void app_main(void)
 {
+    esp_reset_reason_t reset_reason = esp_reset_reason();
+    const char *reason = "unknown";
+    switch (reset_reason) {
+    case ESP_RST_POWERON: reason = "power on"; break;
+    case ESP_RST_EXT: reason = "external reset"; break;
+    case ESP_RST_SW: reason = "software restart"; break;
+    case ESP_RST_PANIC: reason = "panic"; break;
+    case ESP_RST_INT_WDT: reason = "interrupt watchdog"; break;
+    case ESP_RST_TASK_WDT: reason = "task watchdog"; break;
+    case ESP_RST_WDT: reason = "watchdog"; break;
+    case ESP_RST_DEEPSLEEP: reason = "deep sleep"; break;
+    case ESP_RST_BROWNOUT: reason = "brownout"; break;
+    default: break;
+    }
+    ESP_LOGW(TAG, "Reset reason: %s (%d)", reason, (int)reset_reason);
     key_events = xQueueCreate(32, sizeof(uint16_t));
     assert(key_events != NULL);
     ESP_ERROR_CHECK(nvs_flash_init());
+    setup_load_target(target_address, &target_addr_type, &target_has_type);
     ESP_ERROR_CHECK(nimble_port_init());
     ble_hs_cfg.sync_cb = ble_sync;
     ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
@@ -573,12 +690,11 @@ void app_main(void)
         .configuration_descriptor = config_desc,
     };
     ESP_ERROR_CHECK(tinyusb_driver_install(&usb));
-    ESP_LOGI(TAG, "Connect native USB and press BOOT to send hello esp");
+    ESP_LOGI(TAG, "Press BOOT to start setup mode");
 
     bool last = gpio_get_level(BUTTON);
     bool stable = last;
     int same_samples = 0;
-    uint16_t usb_keys = 0;
     while (true) {
         uint16_t state;
         while (xQueueReceive(key_events, &state, 0) == pdTRUE) {
@@ -607,10 +723,8 @@ void app_main(void)
                 vTaskDelay(pdMS_TO_TICKS(10));
             }
             if (sent) {
-                usb_keys = state;
                 ESP_LOGI(TAG, "USB key state=0x%04x", state);
             } else {
-                usb_keys = 0;
                 ESP_LOGW(TAG, "USB keyboard unavailable; key event dropped");
             }
         }
@@ -623,7 +737,7 @@ void app_main(void)
         }
         if (same_samples == 3 && stable != reading) {
             stable = reading;
-            if (!stable && tud_mounted() && !usb_keys) send_test();
+            if (!stable) setup_start(own_addr_type, scan_event);
         }
         vTaskDelay(pdMS_TO_TICKS(10));
     }
