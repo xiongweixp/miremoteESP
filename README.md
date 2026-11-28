@@ -21,9 +21,61 @@
 - 带原生 USB/OTG 接口的 ESP32-S3 开发板，以及支持数据传输的 USB 线。
 - 安装 ESP-IDF 5.3 或 5.4 的电脑。首次构建需要联网下载 `espressif/esp_tinyusb` 组件。
 
+ESP-IDF 5.4.2 开发工具链可从百度网盘下载：[`esp-idf-v5.4.2.tar.gz`](https://pan.baidu.com/s/1ywd1yaS2BiW3awkteKu1oQ?pwd=agpi)，提取码：`agpi`。
+
 本项目针对已验证的遥控器语音格式和按键报告实现。其他 BLE 遥控器即使能够连接，也可能需要适配；不支持经典蓝牙遥控器或需要输入、确认密码的配对方式。
 
+### 在 WSL 中安装 ESP-IDF
+
+以下以 Ubuntu WSL 2 和 ESP-IDF 5.4.2 为例。先在 WSL 终端安装依赖：
+
+```bash
+sudo apt update
+sudo apt install -y git wget flex bison gperf python3 python3-venv python3-pip cmake ninja-build ccache libffi-dev libssl-dev dfu-util libusb-1.0-0
+```
+
+将下载的 `esp-idf-v5.4.2.tar.gz` 放到 WSL 可访问的位置，然后解压到 `~/esp`。例如文件在 Windows 的下载目录中：
+
+```bash
+mkdir -p ~/esp
+tar -xzf '/mnt/c/Users/Windows用户名/Downloads/esp-idf-v5.4.2.tar.gz' -C ~/esp
+```
+
+将路径替换为实际位置，并检查解压后的目录名。以下假设目录为 `~/esp/esp-idf`；如果目录名不同，请相应调整路径。安装 ESP32-S3 所需工具和 Python 环境：
+
+```bash
+cd ~/esp/esp-idf
+./install.sh esp32s3
+. ./export.sh
+```
+
+安装过程需要联网下载工具和 Python 依赖。后续每次打开新的 WSL 终端进行构建或烧录前，都需要运行 `. ~/esp/esp-idf/export.sh`。若解压包缺少子模块，或安装时提示子模块版本不匹配，请按 ESP-IDF 的提示补齐与该版本匹配的子模块。
+
 ## 编译与烧录
+
+### Windows 11 + WSL 连接开发板
+
+在 WSL 2 中烧录时，需要先把开发板的 USB 串口设备从 Windows 附加到 WSL：
+
+1. 在 Windows 的 CMD 或 PowerShell 中使用 `winget install usbipd` 安装 [usbipd-win](https://github.com/dorssel/usbipd-win)，并启动已安装 ESP-IDF 的 WSL 2 发行版。
+2. 用支持数据传输的 USB 线将开发板的 USB COM/串口接口连接到电脑。在 Windows PowerShell 中运行 `usbipd list`，找到对应设备的 `BUSID`。
+3. 首次共享该设备时，以管理员身份打开 PowerShell，运行以下命令，将 `4-4` 替换为实际 `BUSID`：
+
+   ```powershell
+   usbipd bind --busid 4-4
+   ```
+
+4. 保持 WSL 运行，在 Windows PowerShell 中附加设备：
+
+   ```powershell
+   usbipd attach --wsl --busid 4-4
+   ```
+
+5. 在 WSL 终端运行 `ls /dev/ttyACM* /dev/ttyUSB*`，确认串口路径，例如 `/dev/ttyACM0` 或 `/dev/ttyUSB0`。忽略不存在的设备类型提示，并在下面的烧录命令中使用实际路径。
+
+设备拔出、复位后若从 WSL 消失，请重新用 `usbipd list` 检查 `BUSID` 并执行 `attach`。烧录完成后，可在 Windows PowerShell 中运行 `usbipd detach --busid 4-4` 将设备交还 Windows。作为键盘和麦克风使用时，原生 USB/OTG 接口应连接到 Windows，无需附加到 WSL。
+
+### 构建与烧录
 
 在项目目录中运行，按实际安装位置修改 ESP-IDF 环境脚本路径和串口：
 
