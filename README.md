@@ -105,17 +105,17 @@ idf.py -p /dev/ttyACM0 flash monitor
 
 配合微信输入法或豆包输入法的语音功能使用时，在输入法设置中找到语音快捷键设置，按一下遥控器的麦克风键，即可将快捷键设置为 Ctrl + F20。再选择小米蓝牙语音遥控器作为输入设备。当前固件发送的是左 Ctrl + F20。
 
-当前按键映射基于遥控器发送的 HID 键值：
+当前遥控器按键映射如下：
 
-| 遥控器 HID 键值 | 电脑接收的按键 |
+| 遥控器按键 | 电脑接收的按键 |
 | --- | --- |
-| F5 | 左 Ctrl + F20 |
+| 语音键 | 左 Ctrl + F20 |
 | 上、下、左、右 | 对应方向键 |
-| Enter | Enter |
-| Power | Esc |
-| `f1` | Backspace |
-| `80` / `81` | 左 Ctrl + Y / 左 Ctrl + Z |
-| `4a` / Menu | 左 Ctrl + C / 左 Ctrl + V |
+| 中间确认键 | Enter |
+| 电源键 | Esc |
+| 回退键 | Backspace |
+| 音量加 / 音量减 | 左 Ctrl + Y / 左 Ctrl + Z |
+| 主页键 / 菜单键 | 左 Ctrl + C / 左 Ctrl + V |
 
 应用可按需绑定这些快捷键。设备会根据 HID Report Map 和 Report Reference 识别标准 8 字节键盘输入报告；无法识别或存在多个匹配报告时，不会转发键盘按键。
 
