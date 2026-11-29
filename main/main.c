@@ -40,12 +40,9 @@ static bool discovering;
 /* 本次连接发现的服务及 HID 报告清单，断线重连时重新收集。 */
 static struct { uint16_t start, end; } gatt_services[32];
 static unsigned gatt_service_count, gatt_service_index;
-static struct { uint16_t value, end, reference; uint8_t report_id, report_type; } hid_inventory[40];
+static struct { uint16_t value, end, reference; uint8_t report_id, report_type; bool notify; } hid_inventory[40];
 static unsigned hid_inventory_count, hid_inventory_index;
-/* Feature 报告逐个读取；active 和 pending 避免并发启动多轮读取。 */
-static unsigned feature_index;
-static bool feature_ready, feature_active, feature_pending, voice_pressed;
-static uint16_t feature_conn = BLE_HS_CONN_HANDLE_NONE;
+static bool voice_pressed;
 /* 报告描述符及解析结果，用于确定唯一的键盘输入句柄和按键布局。 */
 static uint16_t hid_map_handle;
 static uint8_t hid_map[2048];
@@ -94,7 +91,6 @@ static void forward_key_state(uint16_t keys)
 static void start_scan(void);
 static void next_report(uint16_t conn);
 static void discover_hid(uint16_t conn);
-static void feature_read_next(uint16_t conn);
 
 /**
  * @brief 判断句柄是否属于 HID Feature 报告。
@@ -106,80 +102,6 @@ static bool is_feature_report(uint16_t handle)
     for (unsigned i = 0; i < hid_inventory_count; ++i)
         if (hid_inventory[i].value == handle && hid_inventory[i].report_type == 3) return true;
     return false;
-}
-
-/**
- * @brief 处理 Feature 报告读取结果并继续扫描。
- * @param conn 当前蓝牙连接句柄。
- * @param error GATT 操作状态。
- * @param attr 读取或写入的 GATT 属性。
- * @param arg 回调或任务的用户参数，未使用时忽略。
- * @return 返回回调处理状态，通常为 0。
- */
-static int feature_read_done(uint16_t conn, const struct ble_gatt_error *error,
-                             struct ble_gatt_attr *attr, void *arg)
-{
-    (void)arg;
-    if (!feature_ready || conn != feature_conn) return 0;
-    unsigned i = feature_index;
-    if (error->status == 0 && attr) {
-        uint8_t data[256];
-        uint16_t len = OS_MBUF_PKTLEN(attr->om);
-        ESP_LOGI(BLE_TAG, "Feature sample handle=%u id=%u voice=%u length=%u (single read)",
-                 hid_inventory[i].value, hid_inventory[i].report_id, voice_pressed, len);
-        if (len <= sizeof(data) && os_mbuf_copydata(attr->om, 0, len, data) == 0) {
-            ESP_LOG_BUFFER_HEX(BLE_TAG, data, len);
-        }
-        else ESP_LOGW(BLE_TAG, "Feature sample could not be copied");
-    } else {
-        ESP_LOGW(BLE_TAG, "Feature sample handle=%u id=%u voice=%u status=%d",
-                 hid_inventory[i].value, hid_inventory[i].report_id, voice_pressed, error->status);
-    }
-    ++feature_index;
-    feature_read_next(conn);
-    return 0;
-}
-
-/**
- * @brief 按顺序读取剩余的 HID Feature 报告。
- * @param conn 当前蓝牙连接句柄。
- */
-static void feature_read_next(uint16_t conn)
-{
-    if (!feature_ready) { feature_active = false; return; }
-    while (feature_index < hid_inventory_count) {
-        if (hid_inventory[feature_index].report_type == 3) {
-            int rc = ble_gattc_read(conn, hid_inventory[feature_index].value, feature_read_done, NULL);
-            if (rc == 0) return;
-            ESP_LOGW(BLE_TAG, "Feature read could not start handle=%u status=%d",
-                     hid_inventory[feature_index].value, rc);
-        }
-        ++feature_index;
-    }
-    ESP_LOGI(BLE_TAG, "Feature sweep complete voice=%u", voice_pressed);
-    feature_active = false;
-    /* 读取期间若再次请求扫描，当前轮结束后再补做一轮。 */
-    if (feature_pending) {
-        feature_pending = false;
-        feature_active = true;
-        feature_index = 0;
-        ESP_LOGI(BLE_TAG, "Feature sweep starting voice=%u", voice_pressed);
-        feature_read_next(conn);
-    }
-}
-
-/**
- * @brief 请求扫描 Feature 报告，必要时延后执行。
- * @param conn 当前蓝牙连接句柄。
- */
-static void request_feature_sweep(uint16_t conn)
-{
-    if (!feature_ready) return;
-    if (feature_active) { feature_pending = true; return; }
-    feature_active = true;
-    feature_index = 0;
-    ESP_LOGI(BLE_TAG, "Feature sweep starting voice=%u", voice_pressed);
-    feature_read_next(conn);
 }
 
 static void discover_next_gatt_service(uint16_t conn);
@@ -318,28 +240,6 @@ static void atvv_subscribe_next(uint16_t conn)
 }
 
 /**
- * @brief 处理 ATVV 服务发现结果。
- * @param conn 当前蓝牙连接句柄。
- * @param error GATT 操作状态。
- * @param svc 发现的 GATT 服务。
- * @param arg 回调或任务的用户参数，未使用时忽略。
- * @return 返回回调处理状态，通常为 0。
- */
-static int atvv_service_check(uint16_t conn, const struct ble_gatt_error *error,
-                              const struct ble_gatt_svc *svc, void *arg)
-{
-    (void)arg;
-    if (error->status == 0) {
-        ESP_LOGI(BLE_TAG, "ATVV service found start=%u end=%u", svc->start_handle, svc->end_handle);
-    } else {
-        ESP_LOGI(BLE_TAG, "ATVV service query complete status=%d", error->status);
-        atvv_index = 0;
-        atvv_subscribe_next(conn);
-    }
-    return 0;
-}
-
-/**
  * @brief 处理设备信息或电池电量的读取结果。
  * @param conn 当前蓝牙连接句柄。
  * @param error GATT 操作状态。
@@ -357,7 +257,6 @@ static int device_info_read(uint16_t conn, const struct ble_gatt_error *error,
         ESP_LOGI(BLE_TAG, "Device info uuid=0x%04x length=%u",
                  device_info[device_info_index].uuid, len);
         if (len <= sizeof(data) && os_mbuf_copydata(attr->om, 0, len, data) == 0) {
-            ESP_LOG_BUFFER_HEX(BLE_TAG, data, len);
             if (device_info[device_info_index].uuid == 0x2a00)
                 setup_set_connected_name(data, len);
             else if (device_info[device_info_index].uuid == 0x2a19 && len == 1)
@@ -473,7 +372,7 @@ static int hid_reference_read(uint16_t conn, const struct ble_gatt_error *error,
         if (os_mbuf_copydata(attr->om, 0, sizeof(data), data) == 0) {
             hid_inventory[hid_inventory_index].report_id = data[0];
             hid_inventory[hid_inventory_index].report_type = data[1];
-            ESP_LOGI(BLE_TAG, "HID reference value=%u report_id=%u report_type=%u",
+            ESP_LOGD(BLE_TAG, "HID reference value=%u report_id=%u report_type=%u",
                      hid_inventory[hid_inventory_index].value, data[0], data[1]);
         }
     } else {
@@ -500,6 +399,9 @@ static int hid_reference_found(uint16_t conn, const struct ble_gatt_error *error
     if (error->status == 0) {
         if (ble_uuid_u16(&dsc->uuid.u) == 0x2908)
             hid_inventory[hid_inventory_index].reference = dsc->handle;
+        if (ble_uuid_u16(&dsc->uuid.u) == 0x2902)
+            for (unsigned i = 0; i < report_count; ++i)
+                if (reports[i].value == value) reports[i].cccd = dsc->handle;
     } else {
         uint16_t reference = hid_inventory[hid_inventory_index].reference;
         if (error->status != BLE_HS_EDONE)
@@ -524,7 +426,7 @@ static void inspect_hid_references(uint16_t conn)
     /* 逐个读取 Report Reference，把报告 ID 和输入/输出类型关联到特征句柄。 */
     while (hid_inventory_index < hid_inventory_count) {
         unsigned i = hid_inventory_index;
-        if (hid_inventory[i].end > hid_inventory[i].value) {
+        if (hid_inventory[i].notify && hid_inventory[i].end > hid_inventory[i].value) {
             int rc = ble_gattc_disc_all_dscs(conn, hid_inventory[i].value,
                                              hid_inventory[i].end, hid_reference_found, NULL);
             if (rc == 0) return;
@@ -548,7 +450,8 @@ static void inspect_hid_references(uint16_t conn)
         }
     }
     if (!keyboard_handle) ESP_LOGW(BLE_TAG, "No unambiguous standard keyboard input report found");
-    discover_hid(conn);
+    report_index = 0;
+    next_report(conn);
 }
 
 /**
@@ -567,8 +470,7 @@ static int hid_map_read(uint16_t conn, const struct ble_gatt_error *error,
         uint8_t data[256];
         uint16_t len = OS_MBUF_PKTLEN(attr->om);
         if (len <= sizeof(data) && os_mbuf_copydata(attr->om, 0, len, data) == 0) {
-            ESP_LOGI(BLE_TAG, "HID report map offset=%u length=%u", attr->offset, len);
-            ESP_LOG_BUFFER_HEX(BLE_TAG, data, len);
+            ESP_LOGD(BLE_TAG, "HID report map offset=%u length=%u", attr->offset, len);
             /* 长读取必须按偏移连续拼接，缺块或超出缓冲区时放弃解析。 */
             if (attr->offset != hid_map_len || len > sizeof(hid_map) - hid_map_len)
                 hid_map_valid = false;
@@ -601,8 +503,9 @@ static int gatt_characteristic_found(uint16_t conn, const struct ble_gatt_error 
     (void)arg;
     if (error->status == 0) {
         char uuid[BLE_UUID_STR_LEN];
-        ESP_LOGI(BLE_TAG, "GATT characteristic uuid=%s definition=%u value=%u properties=0x%02x",
-                 ble_uuid_to_str(&chr->uuid.u, uuid), chr->def_handle, chr->val_handle,
+        ble_uuid_to_str(&chr->uuid.u, uuid);
+        ESP_LOGD(BLE_TAG, "GATT characteristic uuid=%s definition=%u value=%u properties=0x%02x",
+                 uuid, chr->def_handle, chr->val_handle,
                  chr->properties);
         unsigned i = gatt_service_index;
         if (gatt_services[i].start == atvv_start && atvv_start) {
@@ -623,8 +526,7 @@ static int gatt_characteristic_found(uint16_t conn, const struct ble_gatt_error 
         if (gatt_services[i].start == device_info_start || gatt_services[i].start == gap_service_start ||
             gatt_services[i].start == battery_service_start) {
             uint16_t type = ble_uuid_u16(&chr->uuid.u);
-            if ((type == 0x2a00 || type == 0x2a29 || type == 0x2a24 || type == 0x2a26 ||
-                 type == 0x2a27 || type == 0x2a28 || type == 0x2a50 ||
+            if (((type == 0x2a00 && gatt_services[i].start == gap_service_start) ||
                  (type == 0x2a19 && gatt_services[i].start == battery_service_start)) &&
                 device_info_count < sizeof(device_info) / sizeof(device_info[0])) {
                 device_info[device_info_count].uuid = type;
@@ -632,11 +534,20 @@ static int gatt_characteristic_found(uint16_t conn, const struct ble_gatt_error 
             }
         }
         if (gatt_services[i].start == service_start) {
+            if (report_count && reports[report_count - 1].end == service_end)
+                reports[report_count - 1].end = chr->def_handle - 1;
             if (hid_inventory_count && hid_inventory[hid_inventory_count - 1].end == service_end)
                 hid_inventory[hid_inventory_count - 1].end = chr->def_handle - 1;
             uint16_t type = ble_uuid_u16(&chr->uuid.u);
             if (type == 0x2a4b) hid_map_handle = chr->val_handle;
+            if ((type == 0x2a4d || type == 0x2a22 || type == 0x2a33) &&
+                (chr->properties & BLE_GATT_CHR_PROP_NOTIFY) && report_count < 16) {
+                reports[report_count].value = chr->val_handle;
+                reports[report_count].end = service_end;
+                reports[report_count++].cccd = 0;
+            }
             if (type == 0x2a4d && hid_inventory_count < sizeof(hid_inventory) / sizeof(hid_inventory[0])) {
+                hid_inventory[hid_inventory_count].notify = (chr->properties & BLE_GATT_CHR_PROP_NOTIFY) != 0;
                 hid_inventory[hid_inventory_count].value = chr->val_handle;
                 hid_inventory[hid_inventory_count].end = service_end;
                 hid_inventory[hid_inventory_count].report_id = 0;
@@ -663,7 +574,12 @@ static void discover_next_gatt_service(uint16_t conn)
 {
     while (gatt_service_index < gatt_service_count) {
         unsigned i = gatt_service_index;
-        ESP_LOGI(BLE_TAG, "GATT inspecting service start=%u end=%u",
+        if (gatt_services[i].start != service_start && gatt_services[i].start != atvv_start &&
+            gatt_services[i].start != gap_service_start && gatt_services[i].start != battery_service_start) {
+            ++gatt_service_index;
+            continue;
+        }
+        ESP_LOGD(BLE_TAG, "GATT inspecting service start=%u end=%u",
                  gatt_services[i].start, gatt_services[i].end);
         int rc = ble_gattc_disc_all_chrs(conn, gatt_services[i].start,
                                          gatt_services[i].end, gatt_characteristic_found, NULL);
@@ -671,15 +587,8 @@ static void discover_next_gatt_service(uint16_t conn)
         ESP_LOGW(BLE_TAG, "GATT characteristic discovery could not start: %d", rc);
         ++gatt_service_index;
     }
-    ESP_LOGI(BLE_TAG, "GATT inventory complete; checking ATVV service");
-    static const ble_uuid128_t atvv_uuid = BLE_UUID128_INIT(
-        0x64, 0xb6, 0x17, 0xf6, 0x01, 0xaf, 0x7d, 0xbc,
-        0x05, 0x4f, 0x21, 0x5a, 0x01, 0x00, 0x5e, 0xab);
-    int rc = ble_gattc_disc_svc_by_uuid(conn, &atvv_uuid.u, atvv_service_check, NULL);
-    if (rc == 0) return;
-    ESP_LOGW(BLE_TAG, "ATVV service query could not start: %d", rc);
-    device_info_index = 0;
-    read_next_device_info(conn);
+    atvv_index = 0;
+    atvv_subscribe_next(conn);
 }
 
 /**
@@ -696,8 +605,9 @@ static int gatt_service_found(uint16_t conn, const struct ble_gatt_error *error,
     (void)arg;
     if (error->status == 0) {
         char uuid[BLE_UUID_STR_LEN];
-        ESP_LOGI(BLE_TAG, "GATT service uuid=%s start=%u end=%u",
-                 ble_uuid_to_str(&svc->uuid.u, uuid), svc->start_handle, svc->end_handle);
+        ble_uuid_to_str(&svc->uuid.u, uuid);
+        ESP_LOGD(BLE_TAG, "GATT service uuid=%s start=%u end=%u",
+                 uuid, svc->start_handle, svc->end_handle);
         if (strcmp(uuid, "ab5e0001-5a21-4f05-bc7d-af01f617b664") == 0) {
             atvv_start = svc->start_handle;
             atvv_end = svc->end_handle;
@@ -749,6 +659,7 @@ static void discover_gatt(uint16_t conn)
     memset(keyboard_report_ids, 0, sizeof(keyboard_report_ids));
     memset(keyboard_wide_ids, 0, sizeof(keyboard_wide_ids));
     hid_inventory_count = hid_inventory_index = 0;
+    report_count = report_index = 0;
     device_info_start = gap_service_start = battery_service_start = 0;
     device_info_count = device_info_index = 0;
     int rc = ble_gattc_disc_all_svcs(conn, gatt_service_found, NULL);
@@ -847,6 +758,15 @@ static void next_report(uint16_t conn)
 {
     /* 逐个查找 CCCD 并启用通知；回调完成后继续下一个报告。 */
     while (report_index < report_count) {
+        if (reports[report_index].cccd) {
+            const uint8_t enable[] = {1, 0};
+            int rc = ble_gattc_write_flat(conn, reports[report_index].cccd,
+                                          enable, sizeof(enable), subscribe_done, NULL);
+            if (rc == 0) return;
+            ESP_LOGW(BLE_TAG, "Subscription failed to start: %d", rc);
+            ++report_index;
+            continue;
+        }
         if (reports[report_index].end > reports[report_index].value) {
             int rc = ble_gattc_disc_all_dscs(conn, reports[report_index].value,
                                             reports[report_index].end, descriptor_found, NULL);
@@ -855,10 +775,7 @@ static void next_report(uint16_t conn)
         }
         ++report_index;
     }
-    ESP_LOGI(BLE_TAG, "HID discovery complete; press a button and inspect report bytes");
-    feature_conn = conn;
-    feature_ready = true;
-    request_feature_sweep(conn);
+    ESP_LOGI(BLE_TAG, "HID discovery complete");
 }
 
 /**
@@ -1090,8 +1007,7 @@ static int scan_event(struct ble_gap_event *event, void *arg)
         remote_connected = false;
         setup_set_disconnected();
         /* 清理连接状态并释放所有按键，防止电脑端残留按住的按键。 */
-        feature_ready = feature_active = feature_pending = voice_pressed = false;
-        feature_conn = BLE_HS_CONN_HANDLE_NONE;
+        voice_pressed = false;
         usb_audio_stop();
         keyboard_handle = 0;
         mtu_started = false;
