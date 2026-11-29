@@ -76,7 +76,7 @@ static QueueHandle_t key_events;
 static bool mtu_started;
 void ble_store_config_init(void);
 
-enum { KEY_F5 = 1, KEY_UP = 2, KEY_DOWN = 4, KEY_LEFT = 8, KEY_RIGHT = 16, KEY_ENTER = 32, KEY_ESCAPE = 64, KEY_BACKSPACE = 128, KEY_CTRL_Y = 256, KEY_CTRL_Z = 512, KEY_CTRL_V = 1024, KEY_CTRL_C = 2048 };
+enum { KEY_F5 = 1, KEY_UP = 2, KEY_DOWN = 4, KEY_LEFT = 8, KEY_RIGHT = 16, KEY_ENTER = 32, KEY_ESCAPE = 64, KEY_BACKSPACE = 128, KEY_CTRL_Y = 256, KEY_CTRL_Z = 512, KEY_CTRL_V = 1024, KEY_CTRL_C = 2048, KEY_COPILOT = 4096 };
 
 /**
  * @brief 将变化的遥控器按键状态发送到 USB 处理队列。
@@ -1058,6 +1058,7 @@ static int scan_event(struct ble_gap_event *event, void *arg)
                     unsigned code = keyboard_wide ? data[i] | (data[i + 1] << 8) : data[i];
                     switch (code) {
                     case HID_KEY_F5: keys |= KEY_F5; break;
+                    case 0x35: keys |= KEY_COPILOT; break;
                     case HID_KEY_ARROW_UP: keys |= KEY_UP; break;
                     case HID_KEY_ARROW_DOWN: keys |= KEY_DOWN; break;
                     case HID_KEY_ARROW_LEFT: keys |= KEY_LEFT; break;
@@ -1307,8 +1308,10 @@ void app_main(void)
             if ((state & KEY_CTRL_Z) && n < 6) keys[n++] = HID_KEY_Z;
             if ((state & KEY_CTRL_C) && n < 6) keys[n++] = HID_KEY_C;
             if ((state & KEY_CTRL_V) && n < 6) keys[n++] = HID_KEY_V;
-            uint8_t modifier = (state & (KEY_F5 | KEY_CTRL_Y | KEY_CTRL_Z | KEY_CTRL_C | KEY_CTRL_V)) ? KEYBOARD_MODIFIER_LEFTCTRL : 0;
-            if (state & KEY_F5) modifier |= KEYBOARD_MODIFIER_LEFTGUI;
+            if ((state & KEY_COPILOT) && n < 6) keys[n++] = HID_KEY_F23;
+            uint8_t modifier = (state & (KEY_CTRL_Y | KEY_CTRL_Z | KEY_CTRL_C | KEY_CTRL_V)) ? KEYBOARD_MODIFIER_LEFTCTRL : 0;
+            if (state & KEY_F5) modifier |= KEYBOARD_MODIFIER_RIGHTCTRL | KEYBOARD_MODIFIER_RIGHTGUI;
+            if (state & KEY_COPILOT) modifier |= KEYBOARD_MODIFIER_LEFTGUI | KEYBOARD_MODIFIER_LEFTSHIFT;
             bool sent = false;
             for (int i = 0; i < 100 && tud_mounted(); ++i) {
                 if (tud_hid_ready() && tud_hid_keyboard_report(REPORT_ID,
