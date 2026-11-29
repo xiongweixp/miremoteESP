@@ -50,7 +50,7 @@ static bool hid_map_valid;
 static bool keyboard_report_ids[256];
 static bool keyboard_wide_ids[256], keyboard_wide;
 static uint16_t keyboard_handle;
-static struct { uint16_t uuid, handle; } device_info[8];
+static struct { uint16_t uuid, handle; } device_info[9];
 static unsigned device_info_count, device_info_index;
 static uint16_t atvv_start, atvv_end;
 static struct { uint16_t value, end, cccd; } atvv_notify[8];
@@ -62,6 +62,7 @@ static bool atvv_key_pressed;
 static uint8_t atvv_mode;
 
 static uint16_t device_info_start;
+static uint16_t battery_service_start;
 static uint16_t gap_service_start;
 static uint16_t remote_keys;
 static QueueHandle_t key_events;
@@ -266,6 +267,8 @@ static int device_info_read(uint16_t conn, const struct ble_gatt_error *error,
             ESP_LOG_BUFFER_HEX(BLE_TAG, data, len);
             if (device_info[device_info_index].uuid == 0x2a00)
                 setup_set_connected_name(data, len);
+            else if (device_info[device_info_index].uuid == 0x2a19 && len == 1)
+                setup_set_battery_level(data[0]);
         }
     } else ESP_LOGW(BLE_TAG, "Device info read status=%d", error->status);
     ++device_info_index;
@@ -477,10 +480,12 @@ static int gatt_characteristic_found(uint16_t conn, const struct ble_gatt_error 
                 atvv_notify[atvv_count++].cccd = 0;
             }
         }
-        if (gatt_services[i].start == device_info_start || gatt_services[i].start == gap_service_start) {
+        if (gatt_services[i].start == device_info_start || gatt_services[i].start == gap_service_start ||
+            gatt_services[i].start == battery_service_start) {
             uint16_t type = ble_uuid_u16(&chr->uuid.u);
             if ((type == 0x2a00 || type == 0x2a29 || type == 0x2a24 || type == 0x2a26 ||
-                 type == 0x2a27 || type == 0x2a28 || type == 0x2a50) &&
+                 type == 0x2a27 || type == 0x2a28 || type == 0x2a50 ||
+                 (type == 0x2a19 && gatt_services[i].start == battery_service_start)) &&
                 device_info_count < sizeof(device_info) / sizeof(device_info[0])) {
                 device_info[device_info_count].uuid = type;
                 device_info[device_info_count++].handle = chr->val_handle;
@@ -550,6 +555,7 @@ static int gatt_service_found(uint16_t conn, const struct ble_gatt_error *error,
             service_end = svc->end_handle;
         }
         if (ble_uuid_u16(&svc->uuid.u) == 0x180a) device_info_start = svc->start_handle;
+        if (ble_uuid_u16(&svc->uuid.u) == 0x180f) battery_service_start = svc->start_handle;
         if (ble_uuid_u16(&svc->uuid.u) == 0x1800) gap_service_start = svc->start_handle;
         if (gatt_service_count < sizeof(gatt_services) / sizeof(gatt_services[0])) {
             gatt_services[gatt_service_count].start = svc->start_handle;
@@ -586,7 +592,7 @@ static void discover_gatt(uint16_t conn)
     memset(keyboard_report_ids, 0, sizeof(keyboard_report_ids));
     memset(keyboard_wide_ids, 0, sizeof(keyboard_wide_ids));
     hid_inventory_count = hid_inventory_index = 0;
-    device_info_start = gap_service_start = 0;
+    device_info_start = gap_service_start = battery_service_start = 0;
     device_info_count = device_info_index = 0;
     int rc = ble_gattc_disc_all_svcs(conn, gatt_service_found, NULL);
     if (rc) {

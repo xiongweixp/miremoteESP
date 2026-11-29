@@ -29,6 +29,7 @@ static TickType_t last_seen[MAX_DEVICES];
 static unsigned count;
 static struct device connected_device;
 static bool connected;
+static int battery_level = -1;
 static char target_name[32];
 static struct device saved_device;
 static bool saved, bonded;
@@ -104,6 +105,7 @@ void setup_set_connected(const ble_addr_t *address)
     if ((custom_name || !connected_device.name[0]) && saved && memcmp(saved_device.addr.val, address->val, 6) == 0)
         memcpy(connected_device.name, saved_device.name, sizeof(connected_device.name));
     connected = true;
+    battery_level = -1;
     portEXIT_CRITICAL(&lock);
 }
 
@@ -154,7 +156,15 @@ void setup_restore_bonded(const ble_addr_t *address)
 
 void setup_set_disconnected(void)
 {
-    portENTER_CRITICAL(&lock); connected = false; portEXIT_CRITICAL(&lock);
+    portENTER_CRITICAL(&lock); connected = false; battery_level = -1; portEXIT_CRITICAL(&lock);
+}
+
+void setup_set_battery_level(uint8_t level)
+{
+    if (level > 100) return;
+    portENTER_CRITICAL(&lock);
+    if (connected) battery_level = level;
+    portEXIT_CRITICAL(&lock);
 }
 
 void setup_load_target(uint8_t address[6], uint8_t *type, bool *has_type)
@@ -216,7 +226,7 @@ void setup_record_device(const struct ble_gap_disc_desc *disc)
 
 static const char page[] =
 "<!doctype html><html lang='zh-CN'><meta name='viewport' content='width=device-width,initial-scale=1'><meta charset='utf-8'><title>遥控器设置</title>"
-"<style>body{font-family:sans-serif;background:#f1f4ef;color:#182720;margin:0;padding:24px}main{max-width:600px;margin:auto}h1{font-size:28px}p{line-height:1.6;color:#526459}button{width:100%;text-align:left;padding:16px;margin:6px 0;border:1px solid #ccd9ce;border-radius:12px;background:white;font-size:16px;color:#182720}small{display:block;color:#627368;margin-top:5px}</style>"
+"<style>body{font-family:sans-serif;background:#f1f4ef;color:#182720;margin:0;padding:24px}main{max-width:600px;margin:auto}h1{font-size:28px}p{line-height:1.6;color:#526459}button{width:100%;text-align:left;padding:16px;margin:6px 0;border:1px solid #ccd9ce;border-radius:12px;background:white;font-size:16px;color:#182720}small{display:block;color:#627368;margin-top:5px}.saved-card{display:flex;align-items:center;justify-content:space-between;gap:16px}.saved-info{min-width:0;overflow-wrap:anywhere}.battery-status{display:flex;align-items:center;gap:8px;flex-shrink:0;font-size:14px;color:#182720}.battery-icon{position:relative;display:block;width:25px;height:13px;padding:2px;border:2px solid #182720;border-radius:3px;box-sizing:border-box}.battery-icon:after{content:'';position:absolute;right:-5px;top:3px;width:2px;height:5px;border-radius:0 1px 1px 0;background:#182720}.battery-fill{display:block;height:100%;background:#182720}.battery-unavailable{font-size:13px;color:#627368}</style>"
 "<main><h1>蓝牙遥控器设置</h1><p>已配对的蓝牙设备</p><div id='connected'>正在获取设备信息...</div><button id='unpair' hidden>取消配对</button><p>请让遥控器进入配对模式，发现的设备会陆续显示。</p><button id='refresh'>重新扫描</button><div id='empty'>正在搜索附近的蓝牙设备...</div><div id='list'></div><p id='status'></p></main>"
 "<script>"
 "let busy=false;const rows=new Map(),status=document.querySelector('#status');"
@@ -224,7 +234,7 @@ static const char page[] =
 "document.querySelector('#unpair').onclick=async()=>{if(busy||!confirm('取消配对并删除此设备的连接记录？'))return;busy=true;try{let r=await fetch('/unpair',{method:'POST'});if(!r.ok)throw Error();document.querySelector('#connected').textContent='暂无已配对或已选择的设备';document.querySelector('#unpair').hidden=true;status.textContent='已取消配对，可以重新选择设备。'}catch(e){status.textContent='取消配对失败，请重试。'}finally{busy=false}};"
 "async function selectDevice(d){if(!confirm('连接 '+(d.name||d.address)+'？'))return;busy=true;status.textContent='正在保存并重启...';try{let r=await fetch('/select',{method:'POST',body:d.address+','+d.type});if(!r.ok)throw Error();status.textContent='已保存，设备正在重启。'}catch(e){busy=false;status.textContent='保存失败，请重试。'}}"
 "async function refreshDevices(){try{if(!busy){let r=await fetch('/devices',{cache:'no-store'});if(!r.ok)throw Error();let devices=await r.json(),seen=new Set();for(let d of devices){let key=d.address+','+d.type,row=rows.get(key);seen.add(key);if(!row){let button=document.createElement('button'),name=document.createElement('span'),detail=document.createElement('small');button.append(name,detail);row={button,name,detail,device:d};button.onclick=()=>selectDevice(row.device);rows.set(key,row);document.querySelector('#list').append(button)}row.device=d;row.name.textContent=d.name||'未命名设备';row.detail.textContent=d.address+' · '+d.rssi+' dBm'}for(let [key,row] of rows)if(!seen.has(key)){row.button.remove();rows.delete(key)}document.querySelector('#empty').hidden=rows.size>0}}catch(e){status.textContent='搜索更新失败，请检查 WiFi。'}finally{setTimeout(refreshDevices,1000)}}"
-"async function refreshSaved(){try{if(!busy){let r=await fetch('/connected',{cache:'no-store'});if(!r.ok)throw Error();let c=await r.json(),v=document.querySelector('#connected');document.querySelector('#unpair').hidden=!c.saved;v.replaceChildren();if(c.saved){let b=document.createElement('button'),s=document.createElement('small');b.textContent=c.name||'未命名设备';s.textContent=c.address+' · '+(c.bonded?'已配对':'已选择，等待配对')+' · 点击修改名称';b.append(s);b.onclick=async()=>{let name=prompt('设置设备名称（最多 31 个 UTF-8 字节）',c.name||'');if(name===null)return;if(!name||new TextEncoder().encode(name).length>31){status.textContent='名称不能为空，最多 31 个 UTF-8 字节。';return}busy=true;try{let r=await fetch('/rename',{method:'POST',body:name});if(!r.ok)throw Error();status.textContent='名称已保存。';b.firstChild.textContent=name}catch(e){status.textContent='名称保存失败，请重试。'}finally{busy=false}};v.append(b)}else v.textContent='暂无已配对或已选择的设备'}}catch(e){}finally{setTimeout(refreshSaved,3000)}}"
+"async function refreshSaved(){try{if(!busy){let r=await fetch('/connected',{cache:'no-store'});if(!r.ok)throw Error();let c=await r.json(),v=document.querySelector('#connected');document.querySelector('#unpair').hidden=!c.saved;v.replaceChildren();if(c.saved){let b=document.createElement('button'),info=document.createElement('span'),n=document.createElement('span'),s=document.createElement('small'),battery=document.createElement('span');b.className='saved-card';info.className='saved-info';n.textContent=c.name||'未命名设备';s.textContent=c.address+' · '+(c.bonded?'已配对':'已选择，等待配对')+' · 点击修改名称';info.append(n,s);battery.className='battery-status';if(c.connected&&Number.isInteger(c.battery)){let icon=document.createElement('span'),fill=document.createElement('span'),label=document.createElement('span');icon.className='battery-icon';icon.setAttribute('aria-hidden','true');fill.className='battery-fill';fill.style.width=Math.max(0,Math.min(100,c.battery))+'%';icon.append(fill);label.textContent=c.battery+'%';battery.setAttribute('aria-label','电量 '+c.battery+'%');battery.append(icon,label)}else{battery.classList.add('battery-unavailable');battery.textContent=c.connected?'电量不可用':'未连接'}b.append(info,battery);b.onclick=async()=>{let name=prompt('设置设备名称（最多 31 个 UTF-8 字节）',c.name||'');if(name===null)return;if(!name||new TextEncoder().encode(name).length>31){status.textContent='名称不能为空，最多 31 个 UTF-8 字节。';return}busy=true;try{let r=await fetch('/rename',{method:'POST',body:name});if(!r.ok)throw Error();status.textContent='名称已保存。';n.textContent=name}catch(e){status.textContent='名称保存失败，请重试。'}finally{busy=false}};v.append(b)}else v.textContent='暂无已配对或已选择的设备'}}catch(e){}finally{setTimeout(refreshSaved,3000)}}"
 "refreshDevices();refreshSaved()</script></html>";
 
 static esp_err_t index_handler(httpd_req_t *req)
@@ -258,14 +268,20 @@ static esp_err_t devices_handler(httpd_req_t *req)
 
 static esp_err_t connected_handler(httpd_req_t *req)
 {
-    struct device snapshot; bool is_saved, is_bonded;
+    struct device snapshot; bool is_saved, is_bonded, is_connected; int battery;
     portENTER_CRITICAL(&lock);
     snapshot = saved_device; is_saved = saved; is_bonded = bonded;
+    is_connected = connected && is_saved && memcmp(connected_device.addr.val, saved_device.addr.val, 6) == 0 &&
+                   connected_device.addr.type == saved_device.addr.type;
+    battery = is_connected ? battery_level : -1;
     portEXIT_CRITICAL(&lock);
     cJSON *object = cJSON_CreateObject();
     if (!object) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
     cJSON_AddBoolToObject(object, "saved", is_saved);
     cJSON_AddBoolToObject(object, "bonded", is_bonded);
+    cJSON_AddBoolToObject(object, "connected", is_connected);
+    if (battery >= 0) cJSON_AddNumberToObject(object, "battery", battery);
+    else cJSON_AddNullToObject(object, "battery");
     if (is_saved) {
         char addr[18]; uint8_t *a = snapshot.addr.val;
         snprintf(addr, sizeof(addr), "%02X:%02X:%02X:%02X:%02X:%02X", a[5], a[4], a[3], a[2], a[1], a[0]);
@@ -346,6 +362,7 @@ static esp_err_t unpair_handler(httpd_req_t *req)
     }
     portENTER_CRITICAL(&lock);
     saved = bonded = custom_name = connected = false;
+    battery_level = -1;
     memset(&saved_device, 0, sizeof(saved_device));
     portEXIT_CRITICAL(&lock);
     unpairing = false;

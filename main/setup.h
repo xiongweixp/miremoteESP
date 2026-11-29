@@ -11,6 +11,7 @@ void setup_record_device(const struct ble_gap_disc_desc *disc);
 void setup_record_target_name(const struct ble_gap_disc_desc *disc);
 void setup_set_connected(const ble_addr_t *address);
 void setup_set_connected_name(const uint8_t *name, size_t len);
+void setup_set_battery_level(uint8_t level);
 void setup_mark_bonded(void);
 void setup_restore_bonded(const ble_addr_t *address);
 void setup_set_disconnected(void);
