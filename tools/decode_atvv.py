@@ -20,6 +20,17 @@ INDEX = (-1, -1, -1, -1, 2, 4, 6, 8)
 
 
 def decode(text):
+    """解析捕获日志并解码 ATVV 音频。
+
+    Args:
+        text: 包含完整捕获标记和数据记录的串口日志。
+
+    Returns:
+        PCM 采样、采样率、音频包数、丢弃数和同步事件数。
+
+    Raises:
+        ValueError: 日志不完整、数据损坏或音频编码不受支持。
+    """
     begin = re.search(r"ATVV_CAPTURE_BEGIN 1 packets=(\d+) dropped=(\d+)", text)
     if not begin:
         raise ValueError("capture start marker missing")
@@ -71,6 +82,7 @@ def decode(text):
 
 
 def main():
+    """解析命令行参数，将日志解码成 WAV 并输出诊断信息。"""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path, help="serial log including capture markers")
     parser.add_argument("wav", type=Path, help="output WAV")

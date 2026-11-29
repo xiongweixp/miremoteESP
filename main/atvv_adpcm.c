@@ -10,14 +10,27 @@ static const int steps[] = {
 };
 static const int changes[] = {-1,-1,-1,-1,2,4,6,8};
 
+/**
+ * @brief 设置 ADPCM 解码器的预测值和步长索引。
+ * @param state ADPCM 解码器状态。
+ * @param predictor ADPCM 预测值。
+ * @param index ADPCM 步长索引，超出范围时限制为 88。
+ */
 void atvv_adpcm_reset(atvv_adpcm_t *state, int16_t predictor, uint8_t index)
 {
     state->predictor = predictor;
     state->index = index > 88 ? 88 : index;
 }
 
+/**
+ * @brief 解码一个 ADPCM 四位数据并更新状态。
+ * @param state ADPCM 解码器状态。
+ * @param nibble 待解码的四位 ADPCM 数据。
+ * @return 解码得到的 16 位 PCM 采样。
+ */
 int16_t atvv_adpcm_decode(atvv_adpcm_t *state, uint8_t nibble)
 {
+    /* 根据当前步长还原差值，并将预测值和步长索引限制在有效范围。 */
     int step = steps[state->index];
     int delta = (step >> 3) + ((nibble & 1) ? step >> 2 : 0) +
                 ((nibble & 2) ? step >> 1 : 0) + ((nibble & 4) ? step : 0);

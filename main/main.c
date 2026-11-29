@@ -27,22 +27,26 @@
 static const char *TAG = "hid_keyboard";
 static const char *BLE_TAG = "ble_scan";
 
-/* BLE addresses are stored least-significant byte first by NimBLE. */
+/* 保存的目标地址按 NimBLE 的低字节在前格式存储；地址类型用于准确匹配广播。 */
 static uint8_t target_address[6];
 static uint8_t target_addr_type;
 static bool target_has_type;
 static uint8_t own_addr_type;
+/* HID 服务范围和待订阅的报告句柄；索引用于串行推进异步 GATT 操作。 */
 static uint16_t service_start, service_end;
 static struct { uint16_t value, end, cccd; } reports[16];
 static unsigned report_count, report_index;
 static bool discovering;
+/* 本次连接发现的服务及 HID 报告清单，断线重连时重新收集。 */
 static struct { uint16_t start, end; } gatt_services[32];
 static unsigned gatt_service_count, gatt_service_index;
 static struct { uint16_t value, end, reference; uint8_t report_id, report_type; } hid_inventory[40];
 static unsigned hid_inventory_count, hid_inventory_index;
+/* Feature 报告逐个读取；active 和 pending 避免并发启动多轮读取。 */
 static unsigned feature_index;
 static bool feature_ready, feature_active, feature_pending, voice_pressed;
 static uint16_t feature_conn = BLE_HS_CONN_HANDLE_NONE;
+/* 报告描述符及解析结果，用于确定唯一的键盘输入句柄和按键布局。 */
 static uint16_t hid_map_handle;
 static uint8_t hid_map[2048];
 static size_t hid_map_len;
@@ -50,8 +54,10 @@ static bool hid_map_valid;
 static bool keyboard_report_ids[256];
 static bool keyboard_wide_ids[256], keyboard_wide;
 static uint16_t keyboard_handle;
+/* 等待读取的设备名称、设备信息和电池电量特征。 */
 static struct { uint16_t uuid, handle; } device_info[9];
 static unsigned device_info_count, device_info_index;
+/* ATVV 的服务范围、通知描述符、命令/控制/音频句柄与协商状态。 */
 static uint16_t atvv_start, atvv_end;
 static struct { uint16_t value, end, cccd; } atvv_notify[8];
 static unsigned atvv_count, atvv_index;
@@ -64,6 +70,7 @@ static uint8_t atvv_mode;
 static uint16_t device_info_start;
 static uint16_t battery_service_start;
 static uint16_t gap_service_start;
+/* 遥控器按键状态通过队列交给主循环，避免在蓝牙回调中等待 USB。 */
 static uint16_t remote_keys;
 static QueueHandle_t key_events;
 static bool mtu_started;
@@ -71,6 +78,10 @@ void ble_store_config_init(void);
 
 enum { KEY_F5 = 1, KEY_UP = 2, KEY_DOWN = 4, KEY_LEFT = 8, KEY_RIGHT = 16, KEY_ENTER = 32, KEY_ESCAPE = 64, KEY_BACKSPACE = 128, KEY_CTRL_Y = 256, KEY_CTRL_Z = 512, KEY_CTRL_V = 1024, KEY_CTRL_C = 2048 };
 
+/**
+ * @brief 将变化的遥控器按键状态发送到 USB 处理队列。
+ * @param keys 遥控器按键状态位掩码。
+ */
 static void forward_key_state(uint16_t keys)
 {
     if (keys == remote_keys) return;
@@ -85,6 +96,11 @@ static void next_report(uint16_t conn);
 static void discover_hid(uint16_t conn);
 static void feature_read_next(uint16_t conn);
 
+/**
+ * @brief 判断句柄是否属于 HID Feature 报告。
+ * @param handle 待检查的 GATT 特征句柄。
+ * @return 句柄属于 Feature 报告时返回 true。
+ */
 static bool is_feature_report(uint16_t handle)
 {
     for (unsigned i = 0; i < hid_inventory_count; ++i)
@@ -92,6 +108,14 @@ static bool is_feature_report(uint16_t handle)
     return false;
 }
 
+/**
+ * @brief 处理 Feature 报告读取结果并继续扫描。
+ * @param conn 当前蓝牙连接句柄。
+ * @param error GATT 操作状态。
+ * @param attr 读取或写入的 GATT 属性。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int feature_read_done(uint16_t conn, const struct ble_gatt_error *error,
                              struct ble_gatt_attr *attr, void *arg)
 {
@@ -116,6 +140,10 @@ static int feature_read_done(uint16_t conn, const struct ble_gatt_error *error,
     return 0;
 }
 
+/**
+ * @brief 按顺序读取剩余的 HID Feature 报告。
+ * @param conn 当前蓝牙连接句柄。
+ */
 static void feature_read_next(uint16_t conn)
 {
     if (!feature_ready) { feature_active = false; return; }
@@ -130,6 +158,7 @@ static void feature_read_next(uint16_t conn)
     }
     ESP_LOGI(BLE_TAG, "Feature sweep complete voice=%u", voice_pressed);
     feature_active = false;
+    /* 读取期间若再次请求扫描，当前轮结束后再补做一轮。 */
     if (feature_pending) {
         feature_pending = false;
         feature_active = true;
@@ -139,6 +168,10 @@ static void feature_read_next(uint16_t conn)
     }
 }
 
+/**
+ * @brief 请求扫描 Feature 报告，必要时延后执行。
+ * @param conn 当前蓝牙连接句柄。
+ */
 static void request_feature_sweep(uint16_t conn)
 {
     if (!feature_ready) return;
@@ -157,6 +190,14 @@ static int hid_map_read(uint16_t conn, const struct ble_gatt_error *error,
 
 static void atvv_subscribe_next(uint16_t conn);
 
+/**
+ * @brief 记录 ATVV 命令写入结果。
+ * @param conn 当前蓝牙连接句柄。
+ * @param error GATT 操作状态。
+ * @param attr 读取或写入的 GATT 属性。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int atvv_write_done(uint16_t conn, const struct ble_gatt_error *error,
                            struct ble_gatt_attr *attr, void *arg)
 {
@@ -165,6 +206,12 @@ static int atvv_write_done(uint16_t conn, const struct ble_gatt_error *error,
     return 0;
 }
 
+/**
+ * @brief 向遥控器发送 ATVV 控制命令。
+ * @param conn 当前蓝牙连接句柄。
+ * @param data 待处理的数据缓冲区。
+ * @param len 数据长度，单位为字节。
+ */
 static void atvv_write(uint16_t conn, const uint8_t *data, size_t len)
 {
     if (!atvv_tx) return;
@@ -174,6 +221,14 @@ static void atvv_write(uint16_t conn, const uint8_t *data, size_t len)
     if (rc) ESP_LOGW(BLE_TAG, "ATVV command could not start: %d", rc);
 }
 
+/**
+ * @brief 处理能力查询写入结果并继续读取设备信息。
+ * @param conn 当前蓝牙连接句柄。
+ * @param error GATT 操作状态。
+ * @param attr 读取或写入的 GATT 属性。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int atvv_caps_written(uint16_t conn, const struct ble_gatt_error *error,
                              struct ble_gatt_attr *attr, void *arg)
 {
@@ -184,6 +239,14 @@ static int atvv_caps_written(uint16_t conn, const struct ble_gatt_error *error,
     return 0;
 }
 
+/**
+ * @brief 处理 ATVV 通知订阅结果并继续下一项。
+ * @param conn 当前蓝牙连接句柄。
+ * @param error GATT 操作状态。
+ * @param attr 读取或写入的 GATT 属性。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int atvv_subscribed(uint16_t conn, const struct ble_gatt_error *error,
                            struct ble_gatt_attr *attr, void *arg)
 {
@@ -195,6 +258,15 @@ static int atvv_subscribed(uint16_t conn, const struct ble_gatt_error *error,
     return 0;
 }
 
+/**
+ * @brief 查找 ATVV 通知描述符并启用通知。
+ * @param conn 当前蓝牙连接句柄。
+ * @param error GATT 操作状态。
+ * @param value 所属特征的值句柄。
+ * @param dsc 发现的 GATT 描述符。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int atvv_descriptor(uint16_t conn, const struct ble_gatt_error *error,
                            uint16_t value, const struct ble_gatt_dsc *dsc, void *arg)
 {
@@ -218,8 +290,13 @@ static int atvv_descriptor(uint16_t conn, const struct ble_gatt_error *error,
     return 0;
 }
 
+/**
+ * @brief 依次订阅 ATVV 通知并发起能力协商。
+ * @param conn 当前蓝牙连接句柄。
+ */
 static void atvv_subscribe_next(uint16_t conn)
 {
+    /* 串行订阅控制和音频通知，完成后再协商 ATVV 版本与编码。 */
     while (atvv_index < atvv_count) {
         if (atvv_notify[atvv_index].end > atvv_notify[atvv_index].value) {
             int rc = ble_gattc_disc_all_dscs(conn, atvv_notify[atvv_index].value,
@@ -240,6 +317,14 @@ static void atvv_subscribe_next(uint16_t conn)
     read_next_device_info(conn);
 }
 
+/**
+ * @brief 处理 ATVV 服务发现结果。
+ * @param conn 当前蓝牙连接句柄。
+ * @param error GATT 操作状态。
+ * @param svc 发现的 GATT 服务。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int atvv_service_check(uint16_t conn, const struct ble_gatt_error *error,
                               const struct ble_gatt_svc *svc, void *arg)
 {
@@ -254,6 +339,14 @@ static int atvv_service_check(uint16_t conn, const struct ble_gatt_error *error,
     return 0;
 }
 
+/**
+ * @brief 处理设备信息或电池电量的读取结果。
+ * @param conn 当前蓝牙连接句柄。
+ * @param error GATT 操作状态。
+ * @param attr 读取或写入的 GATT 属性。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int device_info_read(uint16_t conn, const struct ble_gatt_error *error,
                             struct ble_gatt_attr *attr, void *arg)
 {
@@ -276,6 +369,10 @@ static int device_info_read(uint16_t conn, const struct ble_gatt_error *error,
     return 0;
 }
 
+/**
+ * @brief 依次读取设备信息并在结束后读取 HID 描述符。
+ * @param conn 当前蓝牙连接句柄。
+ */
 static void read_next_device_info(uint16_t conn)
 {
     while (device_info_index < device_info_count) {
@@ -294,7 +391,10 @@ static void read_next_device_info(uint16_t conn)
     inspect_hid_references(conn);
 }
 
-/* Accept the standard eight-byte keyboard layout used by the forwarding code. */
+/* 解析报告描述符，仅选择支持的标准键盘或 ATVV 键盘布局。 */
+/**
+ * @brief 解析 HID 描述符并标记支持的键盘报告。
+ */
 static void identify_keyboard_reports(void)
 {
     struct globals { uint32_t page, size, count, id; } g = {0}, stack[8];
@@ -356,6 +456,14 @@ static void identify_keyboard_reports(void)
     }
 }
 
+/**
+ * @brief 读取 HID 报告的 ID 和类型。
+ * @param conn 当前蓝牙连接句柄。
+ * @param error GATT 操作状态。
+ * @param attr 读取或写入的 GATT 属性。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int hid_reference_read(uint16_t conn, const struct ble_gatt_error *error,
                               struct ble_gatt_attr *attr, void *arg)
 {
@@ -376,6 +484,15 @@ static int hid_reference_read(uint16_t conn, const struct ble_gatt_error *error,
     return 0;
 }
 
+/**
+ * @brief 查找报告引用描述符并发起读取。
+ * @param conn 当前蓝牙连接句柄。
+ * @param error GATT 操作状态。
+ * @param value 所属特征的值句柄。
+ * @param dsc 发现的 GATT 描述符。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int hid_reference_found(uint16_t conn, const struct ble_gatt_error *error,
                                uint16_t value, const struct ble_gatt_dsc *dsc, void *arg)
 {
@@ -398,8 +515,13 @@ static int hid_reference_found(uint16_t conn, const struct ble_gatt_error *error
     return 0;
 }
 
+/**
+ * @brief 遍历报告引用并选择唯一的键盘输入报告。
+ * @param conn 当前蓝牙连接句柄。
+ */
 static void inspect_hid_references(uint16_t conn)
 {
+    /* 逐个读取 Report Reference，把报告 ID 和输入/输出类型关联到特征句柄。 */
     while (hid_inventory_index < hid_inventory_count) {
         unsigned i = hid_inventory_index;
         if (hid_inventory[i].end > hid_inventory[i].value) {
@@ -411,6 +533,7 @@ static void inspect_hid_references(uint16_t conn)
         ++hid_inventory_index;
     }
     ESP_LOGI(BLE_TAG, "HID report inventory complete; starting HID subscription");
+    /* 只有找到唯一匹配的键盘报告才转发按键，避免误把其他报告当作键盘。 */
     for (unsigned i = 0; i < hid_inventory_count; ++i) {
         if (hid_inventory[i].report_type == 1 && keyboard_report_ids[hid_inventory[i].report_id]) {
             if (keyboard_handle) {
@@ -428,6 +551,14 @@ static void inspect_hid_references(uint16_t conn)
     discover_hid(conn);
 }
 
+/**
+ * @brief 拼接并校验分段读取的 HID 报告描述符。
+ * @param conn 当前蓝牙连接句柄。
+ * @param error GATT 操作状态。
+ * @param attr 读取或写入的 GATT 属性。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int hid_map_read(uint16_t conn, const struct ble_gatt_error *error,
                         struct ble_gatt_attr *attr, void *arg)
 {
@@ -438,6 +569,7 @@ static int hid_map_read(uint16_t conn, const struct ble_gatt_error *error,
         if (len <= sizeof(data) && os_mbuf_copydata(attr->om, 0, len, data) == 0) {
             ESP_LOGI(BLE_TAG, "HID report map offset=%u length=%u", attr->offset, len);
             ESP_LOG_BUFFER_HEX(BLE_TAG, data, len);
+            /* 长读取必须按偏移连续拼接，缺块或超出缓冲区时放弃解析。 */
             if (attr->offset != hid_map_len || len > sizeof(hid_map) - hid_map_len)
                 hid_map_valid = false;
             else if (hid_map_valid) {
@@ -455,6 +587,14 @@ static int hid_map_read(uint16_t conn, const struct ble_gatt_error *error,
     return 0;
 }
 
+/**
+ * @brief 记录发现的 ATVV、HID 和设备信息特征。
+ * @param conn 当前蓝牙连接句柄。
+ * @param error GATT 操作状态。
+ * @param chr 发现的 GATT 特征。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int gatt_characteristic_found(uint16_t conn, const struct ble_gatt_error *error,
                                      const struct ble_gatt_chr *chr, void *arg)
 {
@@ -515,6 +655,10 @@ static int gatt_characteristic_found(uint16_t conn, const struct ble_gatt_error 
     return 0;
 }
 
+/**
+ * @brief 依次发现已收集服务的特征。
+ * @param conn 当前蓝牙连接句柄。
+ */
 static void discover_next_gatt_service(uint16_t conn)
 {
     while (gatt_service_index < gatt_service_count) {
@@ -538,6 +682,14 @@ static void discover_next_gatt_service(uint16_t conn)
     read_next_device_info(conn);
 }
 
+/**
+ * @brief 记录远程设备的服务及其句柄范围。
+ * @param conn 当前蓝牙连接句柄。
+ * @param error GATT 操作状态。
+ * @param svc 发现的 GATT 服务。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int gatt_service_found(uint16_t conn, const struct ble_gatt_error *error,
                               const struct ble_gatt_svc *svc, void *arg)
 {
@@ -572,10 +724,15 @@ static int gatt_service_found(uint16_t conn, const struct ble_gatt_error *error,
     return 0;
 }
 
+/**
+ * @brief 清空旧连接的发现状态并开始服务发现。
+ * @param conn 当前蓝牙连接句柄。
+ */
 static void discover_gatt(uint16_t conn)
 {
     if (discovering) return;
     discovering = true;
+    /* 句柄属于当前连接，每次重新发现前清空上一次的结果。 */
     gatt_service_count = gatt_service_index = 0;
     atvv_start = atvv_end = 0;
     atvv_tx = atvv_ctl = atvv_rx = 0;
@@ -601,6 +758,14 @@ static void discover_gatt(uint16_t conn)
     }
 }
 
+/**
+ * @brief 处理 MTU 交换结果并开始服务发现。
+ * @param conn 当前蓝牙连接句柄。
+ * @param error GATT 操作状态。
+ * @param mtu 协商后的 ATT MTU。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int mtu_exchanged(uint16_t conn, const struct ble_gatt_error *error,
                          uint16_t mtu, void *arg)
 {
@@ -611,6 +776,10 @@ static int mtu_exchanged(uint16_t conn, const struct ble_gatt_error *error,
     return 0;
 }
 
+/**
+ * @brief 发起一次 ATT MTU 交换。
+ * @param conn 当前蓝牙连接句柄。
+ */
 static void start_mtu_exchange(uint16_t conn)
 {
     if (mtu_started) return;
@@ -622,6 +791,14 @@ static void start_mtu_exchange(uint16_t conn)
     }
 }
 
+/**
+ * @brief 处理 HID 通知订阅结果并继续下一项。
+ * @param conn 当前蓝牙连接句柄。
+ * @param error GATT 操作状态。
+ * @param attr 读取或写入的 GATT 属性。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int subscribe_done(uint16_t conn, const struct ble_gatt_error *error,
                           struct ble_gatt_attr *attr, void *arg)
 {
@@ -633,6 +810,15 @@ static int subscribe_done(uint16_t conn, const struct ble_gatt_error *error,
     return 0;
 }
 
+/**
+ * @brief 查找 HID 报告的 CCCD 并启用通知。
+ * @param conn 当前蓝牙连接句柄。
+ * @param error GATT 操作状态。
+ * @param value 所属特征的值句柄。
+ * @param dsc 发现的 GATT 描述符。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int descriptor_found(uint16_t conn, const struct ble_gatt_error *error,
                             uint16_t value, const struct ble_gatt_dsc *dsc, void *arg)
 {
@@ -653,8 +839,13 @@ static int descriptor_found(uint16_t conn, const struct ble_gatt_error *error,
     return 0;
 }
 
+/**
+ * @brief 依次发现并订阅 HID 报告通知。
+ * @param conn 当前蓝牙连接句柄。
+ */
 static void next_report(uint16_t conn)
 {
+    /* 逐个查找 CCCD 并启用通知；回调完成后继续下一个报告。 */
     while (report_index < report_count) {
         if (reports[report_index].end > reports[report_index].value) {
             int rc = ble_gattc_disc_all_dscs(conn, reports[report_index].value,
@@ -670,6 +861,14 @@ static void next_report(uint16_t conn)
     request_feature_sweep(conn);
 }
 
+/**
+ * @brief 收集支持通知的 HID 特征及其句柄范围。
+ * @param conn 当前蓝牙连接句柄。
+ * @param error GATT 操作状态。
+ * @param chr 发现的 GATT 特征。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int characteristic_found(uint16_t conn, const struct ble_gatt_error *error,
                                 const struct ble_gatt_chr *chr, void *arg)
 {
@@ -694,6 +893,14 @@ static int characteristic_found(uint16_t conn, const struct ble_gatt_error *erro
     return 0;
 }
 
+/**
+ * @brief 处理 HID 服务发现结果并发现其特征。
+ * @param conn 当前蓝牙连接句柄。
+ * @param error GATT 操作状态。
+ * @param svc 发现的 GATT 服务。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int service_found(uint16_t conn, const struct ble_gatt_error *error,
                          const struct ble_gatt_svc *svc, void *arg)
 {
@@ -710,6 +917,10 @@ static int service_found(uint16_t conn, const struct ble_gatt_error *error,
     return 0;
 }
 
+/**
+ * @brief 重新发现 HID 服务及报告特征。
+ * @param conn 当前蓝牙连接句柄。
+ */
 static void discover_hid(uint16_t conn)
 {
     service_start = service_end = 0;
@@ -718,6 +929,12 @@ static void discover_hid(uint16_t conn)
     if (rc) ESP_LOGE(BLE_TAG, "HID service discovery could not start: %d", rc);
 }
 
+/**
+ * @brief 处理扫描、连接、加密、通知与断线事件。
+ * @param event 蓝牙 GAP 事件。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ * @return 返回回调处理状态，通常为 0。
+ */
 static int scan_event(struct ble_gap_event *event, void *arg)
 {
     static bool remote_connected;
@@ -732,6 +949,7 @@ static int scan_event(struct ble_gap_event *event, void *arg)
         if (!target_has_type) break;
         if (memcmp(disc->addr.val, target_address, sizeof(target_address)) != 0) break;
         if (disc->addr.type != target_addr_type) break;
+        /* 设置页可展示附近设备，但自动连接只针对保存的地址和地址类型。 */
         connecting_address = disc->addr;
         setup_record_target_name(disc);
         ESP_LOGI(BLE_TAG, "Target found, address type=%u RSSI=%d; connecting", disc->addr.type, disc->rssi);
@@ -778,6 +996,7 @@ static int scan_event(struct ble_gap_event *event, void *arg)
         uint8_t data[256];
         uint16_t copied = len < sizeof(data) ? len : sizeof(data);
         if (os_mbuf_copydata(event->notify_rx.om, 0, copied, data) == 0) {
+            /* 将 ATVV 音频及启停、同步事件按接收顺序送入解码队列。 */
             for (unsigned i = 0; i < atvv_count; ++i) {
                 if (event->notify_rx.attr_handle == atvv_notify[i].value) {
                     if (event->notify_rx.attr_handle == atvv_rx && copied == len)
@@ -812,6 +1031,7 @@ static int scan_event(struct ble_gap_event *event, void *arg)
                 break;
             }
 
+            /* 按请求启动的模式需要主机发送麦克风开关命令。 */
             if (atvv_version && atvv_codec && atvv_mode == 0 && len == 8) {
                 bool input_report = false, pressed = false;
                 for (unsigned i = 0; i < hid_inventory_count; ++i)
@@ -868,6 +1088,7 @@ static int scan_event(struct ble_gap_event *event, void *arg)
         ESP_LOGW(BLE_TAG, "Disconnected: reason=%d; scanning again", event->disconnect.reason);
         remote_connected = false;
         setup_set_disconnected();
+        /* 清理连接状态并释放所有按键，防止电脑端残留按住的按键。 */
         feature_ready = feature_active = feature_pending = voice_pressed = false;
         feature_conn = BLE_HS_CONN_HANDLE_NONE;
         usb_audio_stop();
@@ -882,6 +1103,9 @@ static int scan_event(struct ble_gap_event *event, void *arg)
     return 0;
 }
 
+/**
+ * @brief 根据目标和设置状态启动蓝牙扫描。
+ */
 static void start_scan(void)
 {
     if (setup_unpairing()) return;
@@ -901,6 +1125,9 @@ static void start_scan(void)
     else ESP_LOGI(BLE_TAG, "Scanning for configured remote");
 }
 
+/**
+ * @brief 蓝牙主机同步后恢复配对状态并启动扫描。
+ */
 static void ble_sync(void)
 {
     ble_addr_t peers[16]; int count = 0;
@@ -914,6 +1141,10 @@ static void ble_sync(void)
     else start_scan();
 }
 
+/**
+ * @brief 运行 NimBLE 主机任务。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ */
 static void ble_host_task(void *arg)
 {
     (void)arg;
@@ -930,6 +1161,12 @@ static const char *string_desc[] = {
 
 uint16_t const *__real_tud_descriptor_string_cb(uint8_t index, uint16_t langid);
 
+/**
+ * @brief 为指定 USB 字符串索引提供中文设备名称。
+ * @param index USB 字符串描述符索引。
+ * @param langid USB 字符串语言标识。
+ * @return USB 字符串描述符指针。
+ */
 uint16_t const *__wrap_tud_descriptor_string_cb(uint8_t index, uint16_t langid)
 {
     static const uint16_t name[] = {
@@ -956,12 +1193,26 @@ static const uint8_t config_desc[] = {
 };
 _Static_assert(sizeof(config_desc) == CONFIG_DESC_LEN, "USB descriptor length mismatch");
 
+/**
+ * @brief 向 TinyUSB 提供 HID 报告描述符。
+ * @param instance TinyUSB 接口实例编号。
+ * @return HID 报告描述符指针。
+ */
 uint8_t const *tud_hid_descriptor_report_cb(uint8_t instance)
 {
     (void)instance;
     return report_desc;
 }
 
+/**
+ * @brief 处理主机读取 HID 报告的请求。
+ * @param instance TinyUSB 接口实例编号。
+ * @param report_id HID 报告 ID。
+ * @param type HID 报告类型。
+ * @param buffer HID 报告数据缓冲区。
+ * @param len 数据长度，单位为字节。
+ * @return 返回报告长度；当前实现返回 0。
+ */
 uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
                                hid_report_type_t type, uint8_t *buffer, uint16_t len)
 {
@@ -969,12 +1220,23 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
     return 0;
 }
 
+/**
+ * @brief 处理主机写入 HID 报告的请求。
+ * @param instance TinyUSB 接口实例编号。
+ * @param report_id HID 报告 ID。
+ * @param type HID 报告类型。
+ * @param buffer HID 报告数据缓冲区。
+ * @param len 数据长度，单位为字节。
+ */
 void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
                            hid_report_type_t type, uint8_t const *buffer, uint16_t len)
 {
     (void)instance; (void)report_id; (void)type; (void)buffer; (void)len;
 }
 
+/**
+ * @brief 初始化存储、蓝牙、USB 和按键处理主循环。
+ */
 void app_main(void)
 {
     esp_reset_reason_t reset_reason = esp_reset_reason();
@@ -992,6 +1254,7 @@ void app_main(void)
     default: break;
     }
     ESP_LOGW(TAG, "Reset reason: %s (%d)", reason, (int)reset_reason);
+    /* 初始化存储、蓝牙和 USB；蓝牙同步后按保存的目标开始扫描。 */
     key_events = xQueueCreate(32, sizeof(uint16_t));
     assert(key_events != NULL);
     usb_audio_init();
@@ -1061,6 +1324,7 @@ void app_main(void)
                 ESP_LOGW(TAG, "USB keyboard unavailable; key event dropped");
             }
         }
+        /* 连续采样确认 BOOT 按键状态，避免抖动反复触发设置模式。 */
         bool reading = gpio_get_level(BUTTON);
         if (reading == last) {
             if (same_samples < 3) ++same_samples;

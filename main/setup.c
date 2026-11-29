@@ -18,25 +18,40 @@
 
 #define MAX_DEVICES 40
 static const char *TAG = "setup";
+/* 蓝牙回调与 HTTP 处理任务共享设备状态，通过临界区保护快照。 */
 static portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
+/* 设置模式、目标已忘记和解绑进行中的状态供不同任务读取。 */
 static atomic_bool active;
 static atomic_bool forgotten;
 static atomic_bool unpairing;
 static uint8_t scan_address_type;
 static ble_gap_event_fn *setup_scan_callback;
+/* 扫描列表按地址和地址类型去重；last_seen 用于满表时淘汰旧设备。 */
 static struct device { ble_addr_t addr; char name[32]; int rssi; } devices[MAX_DEVICES];
 static TickType_t last_seen[MAX_DEVICES];
 static unsigned count;
+/* 当前连接、已保存的目标和广播名称分别维护，避免断线后丢失配对信息。 */
 static struct device connected_device;
 static bool connected;
+/* -1 表示尚未读取到有效电量；电量不跨连接保存。 */
 static int battery_level = -1;
 static char target_name[32];
 static struct device saved_device;
 static bool saved, bonded;
+/* 用户自定义名称优先于遥控器广播或设备信息中的名称。 */
 static bool custom_name;
 
+/**
+ * @brief 校验并复制 UTF-8 名称，确保按字符边界截断。
+ * @param dest 接收名称的目标缓冲区。
+ * @param capacity 目标缓冲区容量，单位为字节。
+ * @param source 输入的名称字节。
+ * @param length 输入名称长度，单位为字节。
+ * @return 输入 UTF-8 有效时返回 true，否则返回 false。
+ */
 static bool copy_utf8_name(char *dest, size_t capacity, const uint8_t *source, size_t length)
 {
+    /* 按完整 UTF-8 字符复制，避免截断多字节字符；非法字节用问号替换。 */
     size_t in = 0, out = 0;
     bool complete = true;
     while (in < length && source[in]) {
@@ -72,8 +87,14 @@ static bool copy_utf8_name(char *dest, size_t capacity, const uint8_t *source, s
     return complete;
 }
 
+/**
+ * @brief 将设备地址、名称和配对状态保存到 NVS。
+ * @param device 设备信息。
+ * @param is_bonded 是否已经完成蓝牙配对。
+ */
 static void save_device(const struct device *device, bool is_bonded)
 {
+    /* 地址和地址类型一起持久化，重启后用于重新扫描和连接。 */
     uint8_t address[7];
     memcpy(address, device->addr.val, 6); address[6] = device->addr.type;
     nvs_handle_t nvs;
@@ -86,6 +107,10 @@ static void save_device(const struct device *device, bool is_bonded)
     nvs_close(nvs);
 }
 
+/**
+ * @brief 从目标设备广播中提取显示名称。
+ * @param disc 扫描到的蓝牙广播信息。
+ */
 void setup_record_target_name(const struct ble_gap_disc_desc *disc)
 {
     struct ble_hs_adv_fields fields;
@@ -97,6 +122,10 @@ void setup_record_target_name(const struct ble_gap_disc_desc *disc)
     }
 }
 
+/**
+ * @brief 记录当前连接设备并清除旧电量。
+ * @param address 设备地址；加载目标时为输出缓冲区。
+ */
 void setup_set_connected(const ble_addr_t *address)
 {
     portENTER_CRITICAL(&lock);
@@ -109,6 +138,11 @@ void setup_set_connected(const ble_addr_t *address)
     portEXIT_CRITICAL(&lock);
 }
 
+/**
+ * @brief 更新连接设备名称并在需要时持久化。
+ * @param name 设备名称字节。
+ * @param len 数据长度，单位为字节。
+ */
 void setup_set_connected_name(const uint8_t *name, size_t len)
 {
     if (!len || forgotten) return;
@@ -128,9 +162,13 @@ void setup_set_connected_name(const uint8_t *name, size_t len)
         }
     }
     portEXIT_CRITICAL(&lock);
+    /* 临界区内只复制快照，较慢的 NVS 写入放到锁外。 */
     if (persist) save_device(&snapshot, is_bonded);
 }
 
+/**
+ * @brief 将当前设备标记为已配对并保存。
+ */
 void setup_mark_bonded(void)
 {
     if (forgotten) return;
@@ -144,6 +182,10 @@ void setup_mark_bonded(void)
     if (persist) save_device(&snapshot, true);
 }
 
+/**
+ * @brief 从蓝牙配对记录恢复目标设备状态。
+ * @param address 设备地址；加载目标时为输出缓冲区。
+ */
 void setup_restore_bonded(const ble_addr_t *address)
 {
     portENTER_CRITICAL(&lock);
@@ -154,11 +196,18 @@ void setup_restore_bonded(const ble_addr_t *address)
     portEXIT_CRITICAL(&lock);
 }
 
+/**
+ * @brief 清除连接状态及当前电量。
+ */
 void setup_set_disconnected(void)
 {
     portENTER_CRITICAL(&lock); connected = false; battery_level = -1; portEXIT_CRITICAL(&lock);
 }
 
+/**
+ * @brief 保存当前连接设备的有效电量。
+ * @param level 电量百分比，有效范围为 0 至 100。
+ */
 void setup_set_battery_level(uint8_t level)
 {
     if (level > 100) return;
@@ -167,8 +216,15 @@ void setup_set_battery_level(uint8_t level)
     portEXIT_CRITICAL(&lock);
 }
 
+/**
+ * @brief 从 NVS 恢复已选择设备及其地址类型。
+ * @param address 设备地址；加载目标时为输出缓冲区。
+ * @param type 输出参数，接收保存的蓝牙地址类型。
+ * @param has_type 输出参数，表示是否找到已保存的地址。
+ */
 void setup_load_target(uint8_t address[6], uint8_t *type, bool *has_type)
 {
+    /* 启动时恢复上次选择的设备；没有保存记录时保留未选择状态。 */
     nvs_handle_t nvs;
     *has_type = false;
     if (nvs_open("remote", NVS_READONLY, &nvs) != ESP_OK) return;
@@ -187,10 +243,26 @@ void setup_load_target(uint8_t address[6], uint8_t *type, bool *has_type)
     nvs_close(nvs);
 }
 
+/**
+ * @brief 查询设置模式是否已启动。
+ * @return 设置模式已启动时返回 true。
+ */
 bool setup_active(void) { return active; }
+/**
+ * @brief 查询已保存目标是否已被忘记。
+ * @return 目标已被忘记时返回 true。
+ */
 bool setup_target_forgotten(void) { return forgotten; }
+/**
+ * @brief 查询是否正在取消配对。
+ * @return 正在解绑时返回 true。
+ */
 bool setup_unpairing(void) { return unpairing; }
 
+/**
+ * @brief 更新设置页面使用的蓝牙扫描列表。
+ * @param disc 扫描到的蓝牙广播信息。
+ */
 void setup_record_device(const struct ble_gap_disc_desc *disc)
 {
     if (!active || !(disc->event_type == BLE_HCI_ADV_RPT_EVTYPE_ADV_IND ||
@@ -203,6 +275,7 @@ void setup_record_device(const struct ble_gap_disc_desc *disc)
     for (i = 0; i < count; ++i)
         if (devices[i].addr.type == disc->addr.type && memcmp(devices[i].addr.val, disc->addr.val, 6) == 0) break;
     TickType_t now = xTaskGetTickCount();
+    /* 列表已满时只替换超过 15 秒未出现的最旧设备。 */
     if (i == count && count == MAX_DEVICES) {
         unsigned oldest = 0;
         for (unsigned j = 1; j < count; ++j)
@@ -224,6 +297,7 @@ void setup_record_device(const struct ble_gap_disc_desc *disc)
     portEXIT_CRITICAL(&lock);
 }
 
+/* 设置页面嵌入固件，由 HTTP 服务直接返回，无需外部静态文件。 */
 static const char page[] =
 "<!doctype html><html lang='zh-CN'><meta name='viewport' content='width=device-width,initial-scale=1'><meta charset='utf-8'><title>遥控器设置</title>"
 "<style>body{font-family:sans-serif;background:#f1f4ef;color:#182720;margin:0;padding:24px}main{max-width:600px;margin:auto}h1{font-size:28px}p{line-height:1.6;color:#526459}button{width:100%;text-align:left;padding:16px;margin:6px 0;border:1px solid #ccd9ce;border-radius:12px;background:white;font-size:16px;color:#182720}small{display:block;color:#627368;margin-top:5px}.saved-card{display:flex;align-items:center;justify-content:space-between;gap:16px}.saved-info{min-width:0;overflow-wrap:anywhere}.battery-status{display:flex;align-items:center;gap:8px;flex-shrink:0;font-size:14px;color:#182720}.battery-icon{position:relative;display:block;width:25px;height:13px;padding:2px;border:2px solid #182720;border-radius:3px;box-sizing:border-box}.battery-icon:after{content:'';position:absolute;right:-5px;top:3px;width:2px;height:5px;border-radius:0 1px 1px 0;background:#182720}.battery-fill{display:block;height:100%;background:#182720}.battery-unavailable{font-size:13px;color:#627368}dialog{box-sizing:border-box;width:min(420px,calc(100% - 32px));border:1px solid #ccd9ce;border-radius:16px;padding:24px;color:#182720;box-shadow:0 18px 60px #18272030}dialog::backdrop{background:#18272099}dialog h2{font-size:21px;margin:0 0 10px}dialog p{margin:0 0 18px}dialog input{box-sizing:border-box;width:100%;padding:12px;border:1px solid #aabdad;border-radius:8px;font-size:16px}dialog .dialog-error{min-height:1.3em;color:#a12d25;font-size:13px;margin:8px 0}.dialog-actions{display:flex;gap:10px}.dialog-actions button{text-align:center;margin:0}.dialog-actions .primary{background:#182720;color:white;border-color:#182720}</style>"
@@ -231,23 +305,40 @@ static const char page[] =
 "<dialog id='modal' aria-labelledby='modal-title' aria-describedby='modal-message'><form method='dialog'><h2 id='modal-title'></h2><p id='modal-message'></p><input id='modal-input' aria-label='设备名称' hidden><div id='modal-error' class='dialog-error' role='alert'></div><div class='dialog-actions'><button id='modal-cancel' type='button'>取消</button><button id='modal-confirm' class='primary' type='submit'>确认</button></div></form></dialog>"
 "<script>"
 "let busy=false;const rows=new Map(),status=document.querySelector('#status'),modal=document.querySelector('#modal'),modalInput=document.querySelector('#modal-input'),modalError=document.querySelector('#modal-error');"
+"/** 打开页面内确认或名称输入弹窗，并返回用户选择。 */"
 "function showModal(title,message,value){return new Promise(resolve=>{document.querySelector('#modal-title').textContent=title;document.querySelector('#modal-message').textContent=message;modalInput.hidden=value===undefined;modalInput.value=value||'';modalError.textContent='';let form=modal.querySelector('form');function finish(result){modal.close();resolve(result)}form.onsubmit=e=>{e.preventDefault();if(value!==undefined&&(!modalInput.value||new TextEncoder().encode(modalInput.value).length>31)){modalError.textContent='名称不能为空，最多 31 个 UTF-8 字节。';modalInput.focus();return}finish(value===undefined?true:modalInput.value)};document.querySelector('#modal-cancel').onclick=()=>finish(null);modal.oncancel=e=>{e.preventDefault();finish(null)};modal.showModal();if(value!==undefined){modalInput.focus();modalInput.select()}else document.querySelector('#modal-confirm').focus()})}"
+"/** 清空当前列表并请求重新扫描附近设备。 */"
 "document.querySelector('#refresh').onclick=async()=>{if(busy)return;busy=true;try{let r=await fetch('/refresh',{method:'POST'});if(!r.ok)throw Error();for(let row of rows.values())row.button.remove();rows.clear();document.querySelector('#empty').hidden=false;status.textContent='正在重新扫描...'}catch(e){status.textContent='无法重新扫描，请重试。'}finally{busy=false}};"
+"/** 确认后取消设备配对并更新页面。 */"
 "document.querySelector('#unpair').onclick=async()=>{if(busy||modal.open)return;if(!await showModal('取消配对','确定删除此设备的连接记录？'))return;busy=true;try{let r=await fetch('/unpair',{method:'POST'});if(!r.ok)throw Error();document.querySelector('#connected').textContent='暂无已配对或已选择的设备';document.querySelector('#unpair').hidden=true;status.textContent='已取消配对，可以重新选择设备。'}catch(e){status.textContent='取消配对失败，请重试。'}finally{busy=false}};"
+"/** 确认选择设备，保存后显示重启提示。 */"
 "async function selectDevice(d){if(busy||modal.open)return;if(!await showModal('连接设备','确定连接 '+(d.name||d.address)+'？'))return;busy=true;status.textContent='正在保存并重启...';try{let r=await fetch('/select',{method:'POST',body:d.address+','+d.type});if(!r.ok)throw Error();document.querySelector('main').innerHTML='<h1>设备正在重启</h1><p>设置已保存。设备重启后将尝试连接遥控器。</p><p>请关闭本页面。</p>'}catch(e){busy=false;status.textContent='保存失败，请重试。'}}"
+"/** 定时获取并更新附近设备列表。 */"
 "async function refreshDevices(){try{if(!busy&&!modal.open){let r=await fetch('/devices',{cache:'no-store'});if(!r.ok)throw Error();let devices=await r.json(),seen=new Set();for(let d of devices){let key=d.address+','+d.type,row=rows.get(key);seen.add(key);if(!row){let button=document.createElement('button'),name=document.createElement('span'),detail=document.createElement('small');button.append(name,detail);row={button,name,detail,device:d};button.onclick=()=>selectDevice(row.device);rows.set(key,row);document.querySelector('#list').append(button)}row.device=d;row.name.textContent=d.name||'未命名设备';row.detail.textContent=d.address+' · '+d.rssi+' dBm'}for(let [key,row] of rows)if(!seen.has(key)){row.button.remove();rows.delete(key)}document.querySelector('#empty').hidden=rows.size>0}}catch(e){status.textContent='搜索更新失败，请检查 WiFi。'}finally{setTimeout(refreshDevices,1000)}}"
+"/** 定时更新已保存设备、配对状态和电量。 */"
 "async function refreshSaved(){try{if(!busy&&!modal.open){let r=await fetch('/connected',{cache:'no-store'});if(!r.ok)throw Error();let c=await r.json(),v=document.querySelector('#connected');document.querySelector('#unpair').hidden=!c.saved;v.replaceChildren();if(c.saved){let b=document.createElement('button'),info=document.createElement('span'),n=document.createElement('span'),s=document.createElement('small'),battery=document.createElement('span');b.className='saved-card';info.className='saved-info';n.textContent=c.name||'未命名设备';s.textContent=c.address+' · '+(c.bonded?'已配对':'已选择，等待配对')+' · 点击修改名称';info.append(n,s);battery.className='battery-status';if(c.connected&&Number.isInteger(c.battery)){let icon=document.createElement('span'),fill=document.createElement('span'),label=document.createElement('span');icon.className='battery-icon';icon.setAttribute('aria-hidden','true');fill.className='battery-fill';fill.style.width=Math.max(0,Math.min(100,c.battery))+'%';icon.append(fill);label.textContent=c.battery+'%';battery.setAttribute('aria-label','电量 '+c.battery+'%');battery.append(icon,label)}else{battery.classList.add('battery-unavailable');battery.textContent=c.connected?'电量不可用':'未连接'}b.append(info,battery);b.onclick=async()=>{if(busy||modal.open)return;let name=await showModal('修改设备名称','最多 31 个 UTF-8 字节。',c.name||'');if(name===null)return;busy=true;try{let r=await fetch('/rename',{method:'POST',body:name});if(!r.ok)throw Error();status.textContent='名称已保存。';n.textContent=name}catch(e){status.textContent='名称保存失败，请重试。'}finally{busy=false}};v.append(b)}else v.textContent='暂无已配对或已选择的设备'}}catch(e){}finally{setTimeout(refreshSaved,3000)}}"
 "refreshDevices();refreshSaved()</script></html>";
 
+/**
+ * @brief 返回内置的设置页面。
+ * @param req 当前 HTTP 请求。
+ * @return 处理成功返回 0，否则返回对应的状态码。
+ */
 static esp_err_t index_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     return httpd_resp_send(req, page, HTTPD_RESP_USE_STRLEN);
 }
 
+/**
+ * @brief 返回扫描到的设备列表。
+ * @param req 当前 HTTP 请求。
+ * @return 处理成功返回 0，否则返回对应的状态码。
+ */
 static esp_err_t devices_handler(httpd_req_t *req)
 {
     struct device snapshot[MAX_DEVICES]; unsigned n;
+    /* 复制扫描结果后再生成 JSON，避免长时间占用共享状态的锁。 */
     portENTER_CRITICAL(&lock); n = count; memcpy(snapshot, devices, n * sizeof(*snapshot)); portEXIT_CRITICAL(&lock);
     cJSON *array = cJSON_CreateArray();
     if (!array) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
@@ -268,6 +359,11 @@ static esp_err_t devices_handler(httpd_req_t *req)
     esp_err_t rc = httpd_resp_sendstr(req, json); free(json); return rc;
 }
 
+/**
+ * @brief 返回已保存设备、连接状态及电量。
+ * @param req 当前 HTTP 请求。
+ * @return 处理成功返回 0，否则返回对应的状态码。
+ */
 static esp_err_t connected_handler(httpd_req_t *req)
 {
     struct device snapshot; bool is_saved, is_bonded, is_connected; int battery;
@@ -275,6 +371,7 @@ static esp_err_t connected_handler(httpd_req_t *req)
     snapshot = saved_device; is_saved = saved; is_bonded = bonded;
     is_connected = connected && is_saved && memcmp(connected_device.addr.val, saved_device.addr.val, 6) == 0 &&
                    connected_device.addr.type == saved_device.addr.type;
+    /* 只为当前连接的已保存设备提供电量，防止显示其他设备的数据。 */
     battery = is_connected ? battery_level : -1;
     portEXIT_CRITICAL(&lock);
     cJSON *object = cJSON_CreateObject();
@@ -296,8 +393,17 @@ static esp_err_t connected_handler(httpd_req_t *req)
     esp_err_t rc = httpd_resp_sendstr(req, json); free(json); return rc;
 }
 
+/* 延迟重启，让设备选择请求有时间把结果返回给浏览器。 */
+/**
+ * @brief 等待 HTTP 响应发送后重启设备。
+ * @param arg 回调或任务的用户参数，未使用时忽略。
+ */
 static void restart_task(void *arg) { (void)arg; vTaskDelay(pdMS_TO_TICKS(1000)); esp_restart(); }
 
+/**
+ * @brief 在需要时恢复设置模式的蓝牙扫描。
+ * @return NimBLE 扫描启动状态码。
+ */
 static int resume_setup_scan(void)
 {
     if (ble_gap_disc_active()) return 0;
@@ -307,6 +413,11 @@ static int resume_setup_scan(void)
     return ble_gap_disc(scan_address_type, BLE_HS_FOREVER, &params, setup_scan_callback, NULL);
 }
 
+/**
+ * @brief 清空扫描列表并重新开始扫描。
+ * @param req 当前 HTTP 请求。
+ * @return 处理成功返回 0，否则返回对应的状态码。
+ */
 static esp_err_t refresh_handler(httpd_req_t *req)
 {
     portENTER_CRITICAL(&lock);
@@ -321,6 +432,11 @@ static esp_err_t refresh_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, "OK");
 }
 
+/**
+ * @brief 取消蓝牙配对并清除已保存设备信息。
+ * @param req 当前 HTTP 请求。
+ * @return 处理成功返回 0，否则返回对应的状态码。
+ */
 static esp_err_t unpair_handler(httpd_req_t *req)
 {
     struct device device; bool has_device;
@@ -329,6 +445,7 @@ static esp_err_t unpair_handler(httpd_req_t *req)
     portEXIT_CRITICAL(&lock);
     if (!has_device) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "No saved device");
 
+    /* 先阻止自动重连并停止扫描，再删除蓝牙配对和已保存的设备信息。 */
     unpairing = true;
     forgotten = true;
     ble_gap_disc_cancel();
@@ -373,8 +490,14 @@ static esp_err_t unpair_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, "OK");
 }
 
+/**
+ * @brief 校验并保存用户设置的设备名称。
+ * @param req 当前 HTTP 请求。
+ * @return 处理成功返回 0，否则返回对应的状态码。
+ */
 static esp_err_t rename_handler(httpd_req_t *req)
 {
+    /* 校验名称后再写入 NVS，并同步已保存和当前连接的显示名称。 */
     char name[sizeof(saved_device.name)] = {0}, clean[sizeof(name)] = {0};
     if (req->content_len <= 0 || req->content_len >= sizeof(name))
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Name must fit in 31 UTF-8 bytes");
@@ -403,6 +526,11 @@ static esp_err_t rename_handler(httpd_req_t *req)
     portEXIT_CRITICAL(&lock);
     return httpd_resp_sendstr(req, "OK");
 }
+/**
+ * @brief 保存用户选择的设备并安排重启。
+ * @param req 当前 HTTP 请求。
+ * @return 处理成功返回 0，否则返回对应的状态码。
+ */
 static esp_err_t select_handler(httpd_req_t *req)
 {
     char body[32];
@@ -414,6 +542,7 @@ static esp_err_t select_handler(httpd_req_t *req)
     if (sscanf(body, "%2x:%2x:%2x:%2x:%2x:%2x,%u%c", &a[5],&a[4],&a[3],&a[2],&a[1],&a[0],&type,&extra) != 7 || type > 1)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid selection");
     uint8_t stored[7]; for (int i = 0; i < 6; ++i) stored[i] = a[i]; stored[6] = type;
+    /* 只允许选择扫描列表中的设备，保存地址后重启并发起连接。 */
     bool found = false; struct device selected = {0};
     portENTER_CRITICAL(&lock);
     for (unsigned i = 0; i < count; ++i) if (devices[i].addr.type == type && memcmp(devices[i].addr.val, stored, 6) == 0) { selected = devices[i]; found = true; break; }
@@ -426,8 +555,14 @@ static esp_err_t select_handler(httpd_req_t *req)
     return httpd_resp_sendstr(req, "OK");
 }
 
+/**
+ * @brief 启动设置热点、HTTP 服务及设备扫描。
+ * @param own_addr_type 本机蓝牙地址类型。
+ * @param scan_cb 处理扫描结果的 GAP 回调。
+ */
 void setup_start(uint8_t own_addr_type, ble_gap_event_fn *scan_cb)
 {
+    /* 设置模式仅启动一次，同时复用蓝牙扫描结果供网页展示。 */
     if (active) return;
     active = true;
     scan_address_type = own_addr_type;
