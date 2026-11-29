@@ -1296,7 +1296,6 @@ void app_main(void)
         while (xQueueReceive(key_events, &state, 0) == pdTRUE) {
             uint8_t keys[6] = {0};
             unsigned n = 0;
-            if ((state & KEY_F5) && n < 6) keys[n++] = HID_KEY_F20;
             if ((state & KEY_UP) && n < 6) keys[n++] = HID_KEY_ARROW_UP;
             if ((state & KEY_DOWN) && n < 6) keys[n++] = HID_KEY_ARROW_DOWN;
             if ((state & KEY_LEFT) && n < 6) keys[n++] = HID_KEY_ARROW_LEFT;
@@ -1309,6 +1308,7 @@ void app_main(void)
             if ((state & KEY_CTRL_C) && n < 6) keys[n++] = HID_KEY_C;
             if ((state & KEY_CTRL_V) && n < 6) keys[n++] = HID_KEY_V;
             uint8_t modifier = (state & (KEY_F5 | KEY_CTRL_Y | KEY_CTRL_Z | KEY_CTRL_C | KEY_CTRL_V)) ? KEYBOARD_MODIFIER_LEFTCTRL : 0;
+            if (state & KEY_F5) modifier |= KEYBOARD_MODIFIER_LEFTGUI;
             bool sent = false;
             for (int i = 0; i < 100 && tud_mounted(); ++i) {
                 if (tud_hid_ready() && tud_hid_keyboard_report(REPORT_ID,
