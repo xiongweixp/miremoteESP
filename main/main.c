@@ -48,9 +48,19 @@ static uint8_t hid_map[2048];
 static size_t hid_map_len;
 static bool hid_map_valid;
 static bool keyboard_report_ids[256];
+static bool keyboard_wide_ids[256], keyboard_wide;
 static uint16_t keyboard_handle;
 static struct { uint16_t uuid, handle; } device_info[8];
 static unsigned device_info_count, device_info_index;
+static uint16_t atvv_start, atvv_end;
+static struct { uint16_t value, end, cccd; } atvv_notify[8];
+static unsigned atvv_count, atvv_index;
+static uint16_t atvv_tx, atvv_ctl, atvv_rx;
+static uint16_t atvv_key_handle;
+static uint8_t atvv_version, atvv_codec, atvv_stream;
+static bool atvv_key_pressed;
+static uint8_t atvv_mode;
+
 static uint16_t device_info_start;
 static uint16_t gap_service_start;
 static uint16_t remote_keys;
@@ -144,6 +154,91 @@ static void read_next_device_info(uint16_t conn);
 static int hid_map_read(uint16_t conn, const struct ble_gatt_error *error,
                         struct ble_gatt_attr *attr, void *arg);
 
+static void atvv_subscribe_next(uint16_t conn);
+
+static int atvv_write_done(uint16_t conn, const struct ble_gatt_error *error,
+                           struct ble_gatt_attr *attr, void *arg)
+{
+    (void)conn; (void)attr; (void)arg;
+    ESP_LOGI(BLE_TAG, "ATVV command write status=%d", error->status);
+    return 0;
+}
+
+static void atvv_write(uint16_t conn, const uint8_t *data, size_t len)
+{
+    if (!atvv_tx) return;
+    ESP_LOGI(BLE_TAG, "ATVV command handle=%u length=%u", atvv_tx, (unsigned)len);
+    ESP_LOG_BUFFER_HEX(BLE_TAG, data, len);
+    int rc = ble_gattc_write_flat(conn, atvv_tx, data, len, atvv_write_done, NULL);
+    if (rc) ESP_LOGW(BLE_TAG, "ATVV command could not start: %d", rc);
+}
+
+static int atvv_caps_written(uint16_t conn, const struct ble_gatt_error *error,
+                             struct ble_gatt_attr *attr, void *arg)
+{
+    (void)attr; (void)arg;
+    ESP_LOGI(BLE_TAG, "ATVV GET_CAPS write status=%d", error->status);
+    device_info_index = 0;
+    read_next_device_info(conn);
+    return 0;
+}
+
+static int atvv_subscribed(uint16_t conn, const struct ble_gatt_error *error,
+                           struct ble_gatt_attr *attr, void *arg)
+{
+    (void)attr; (void)arg;
+    ESP_LOGI(BLE_TAG, "ATVV notify handle=%u subscription status=%d",
+             atvv_notify[atvv_index].value, error->status);
+    ++atvv_index;
+    atvv_subscribe_next(conn);
+    return 0;
+}
+
+static int atvv_descriptor(uint16_t conn, const struct ble_gatt_error *error,
+                           uint16_t value, const struct ble_gatt_dsc *dsc, void *arg)
+{
+    (void)value; (void)arg;
+    if (error->status == 0) {
+        if (ble_uuid_u16(&dsc->uuid.u) == 0x2902) atvv_notify[atvv_index].cccd = dsc->handle;
+        return 0;
+    }
+    if (error->status == BLE_HS_EDONE && atvv_notify[atvv_index].cccd) {
+        const uint8_t enable[] = {1, 0};
+        int rc = ble_gattc_write_flat(conn, atvv_notify[atvv_index].cccd,
+                                      enable, sizeof(enable), atvv_subscribed, NULL);
+        if (!rc) return 0;
+        ESP_LOGW(BLE_TAG, "ATVV subscription could not start: %d", rc);
+    } else {
+        ESP_LOGW(BLE_TAG, "ATVV descriptor discovery status=%d handle=%u",
+                 error->status, atvv_notify[atvv_index].value);
+    }
+    ++atvv_index;
+    atvv_subscribe_next(conn);
+    return 0;
+}
+
+static void atvv_subscribe_next(uint16_t conn)
+{
+    while (atvv_index < atvv_count) {
+        if (atvv_notify[atvv_index].end > atvv_notify[atvv_index].value) {
+            int rc = ble_gattc_disc_all_dscs(conn, atvv_notify[atvv_index].value,
+                                             atvv_notify[atvv_index].end, atvv_descriptor, NULL);
+            if (!rc) return;
+            ESP_LOGW(BLE_TAG, "ATVV descriptor discovery could not start: %d", rc);
+        }
+        ++atvv_index;
+    }
+    if (atvv_tx && atvv_count) {
+        const uint8_t caps[] = {0x0a, 0x01, 0x00, 0x00, 0x03, 0x03};
+        ESP_LOGI(BLE_TAG, "ATVV sending GET_CAPS");
+        int rc = ble_gattc_write_flat(conn, atvv_tx, caps, sizeof(caps), atvv_caps_written, NULL);
+        if (!rc) return;
+        ESP_LOGW(BLE_TAG, "ATVV GET_CAPS could not start: %d", rc);
+    }
+    device_info_index = 0;
+    read_next_device_info(conn);
+}
+
 static int atvv_service_check(uint16_t conn, const struct ble_gatt_error *error,
                               const struct ble_gatt_svc *svc, void *arg)
 {
@@ -152,8 +247,8 @@ static int atvv_service_check(uint16_t conn, const struct ble_gatt_error *error,
         ESP_LOGI(BLE_TAG, "ATVV service found start=%u end=%u", svc->start_handle, svc->end_handle);
     } else {
         ESP_LOGI(BLE_TAG, "ATVV service query complete status=%d", error->status);
-        device_info_index = 0;
-        read_next_device_info(conn);
+        atvv_index = 0;
+        atvv_subscribe_next(conn);
     }
     return 0;
 }
@@ -201,7 +296,7 @@ static void identify_keyboard_reports(void)
 {
     struct globals { uint32_t page, size, count, id; } g = {0}, stack[8];
     uint32_t bits[256] = {0};
-    bool modifiers[256] = {0}, keys[256] = {0};
+    bool modifiers[256] = {0}, keys[256] = {0}, atvv_keys[256] = {0};
     unsigned depth = 0;
     uint32_t usage = 0, usage_min = 0, usage_max = 0;
     for (size_t pos = 0; pos < hid_map_len;) {
@@ -243,13 +338,19 @@ static void identify_keyboard_reports(void)
                 if (g.page == 7 && bits[g.id] == 16 && g.size == 8 && g.count == 6 &&
                     (value & 3) == 0 && (usage_min || usage_max || usage))
                     keys[g.id] = true;
+                if (atvv_start && g.page == 7 && bits[g.id] == 0 && g.size == 16 &&
+                    g.count == 3 && (value & 3) == 0 && usage_min == 0 && usage_max == 0xfe)
+                    atvv_keys[g.id] = true;
                 bits[g.id] += g.size * g.count;
             }
             usage = usage_min = usage_max = 0;
         }
     }
-    for (unsigned i = 0; i < 256; ++i)
-        keyboard_report_ids[i] = modifiers[i] && keys[i] && bits[i] == 64;
+    for (unsigned i = 0; i < 256; ++i) {
+        keyboard_wide_ids[i] = atvv_keys[i] && bits[i] == 48;
+        keyboard_report_ids[i] = (modifiers[i] && keys[i] && bits[i] == 64) ||
+                                 keyboard_wide_ids[i];
+    }
 }
 
 static int hid_reference_read(uint16_t conn, const struct ble_gatt_error *error,
@@ -315,6 +416,7 @@ static void inspect_hid_references(uint16_t conn)
                 break;
             }
             keyboard_handle = hid_inventory[i].value;
+            keyboard_wide = keyboard_wide_ids[hid_inventory[i].report_id];
             ESP_LOGI(BLE_TAG, "Standard keyboard input handle=%u report_id=%u",
                      keyboard_handle, hid_inventory[i].report_id);
         }
@@ -360,6 +462,21 @@ static int gatt_characteristic_found(uint16_t conn, const struct ble_gatt_error 
                  ble_uuid_to_str(&chr->uuid.u, uuid), chr->def_handle, chr->val_handle,
                  chr->properties);
         unsigned i = gatt_service_index;
+        if (gatt_services[i].start == atvv_start && atvv_start) {
+            if (strcmp(uuid, "ab5e0002-5a21-4f05-bc7d-af01f617b664") == 0)
+                atvv_tx = chr->val_handle;
+            if (strcmp(uuid, "ab5e0004-5a21-4f05-bc7d-af01f617b664") == 0)
+                atvv_ctl = chr->val_handle;
+            if (strcmp(uuid, "ab5e0003-5a21-4f05-bc7d-af01f617b664") == 0)
+                atvv_rx = chr->val_handle;
+            if (atvv_count && atvv_notify[atvv_count - 1].end == atvv_end)
+                atvv_notify[atvv_count - 1].end = chr->def_handle - 1;
+            if ((chr->properties & BLE_GATT_CHR_PROP_NOTIFY) && atvv_count < 8) {
+                atvv_notify[atvv_count].value = chr->val_handle;
+                atvv_notify[atvv_count].end = atvv_end;
+                atvv_notify[atvv_count++].cccd = 0;
+            }
+        }
         if (gatt_services[i].start == device_info_start || gatt_services[i].start == gap_service_start) {
             uint16_t type = ble_uuid_u16(&chr->uuid.u);
             if ((type == 0x2a00 || type == 0x2a29 || type == 0x2a24 || type == 0x2a26 ||
@@ -424,6 +541,10 @@ static int gatt_service_found(uint16_t conn, const struct ble_gatt_error *error,
         char uuid[BLE_UUID_STR_LEN];
         ESP_LOGI(BLE_TAG, "GATT service uuid=%s start=%u end=%u",
                  ble_uuid_to_str(&svc->uuid.u, uuid), svc->start_handle, svc->end_handle);
+        if (strcmp(uuid, "ab5e0001-5a21-4f05-bc7d-af01f617b664") == 0) {
+            atvv_start = svc->start_handle;
+            atvv_end = svc->end_handle;
+        }
         if (ble_uuid_u16(&svc->uuid.u) == 0x1812 && !service_start) {
             service_start = svc->start_handle;
             service_end = svc->end_handle;
@@ -450,11 +571,20 @@ static void discover_gatt(uint16_t conn)
     if (discovering) return;
     discovering = true;
     gatt_service_count = gatt_service_index = 0;
+    atvv_start = atvv_end = 0;
+    atvv_tx = atvv_ctl = atvv_rx = 0;
+    atvv_key_handle = 0;
+    atvv_version = atvv_codec = atvv_stream = 0;
+    atvv_mode = 0;
+    atvv_key_pressed = false;
+    atvv_count = atvv_index = 0;
     service_start = service_end = hid_map_handle = 0;
     keyboard_handle = 0;
+    keyboard_wide = false;
     hid_map_len = 0;
     hid_map_valid = true;
     memset(keyboard_report_ids, 0, sizeof(keyboard_report_ids));
+    memset(keyboard_wide_ids, 0, sizeof(keyboard_wide_ids));
     hid_inventory_count = hid_inventory_index = 0;
     device_info_start = gap_service_start = 0;
     device_info_count = device_info_index = 0;
@@ -642,17 +772,65 @@ static int scan_event(struct ble_gap_event *event, void *arg)
         uint8_t data[256];
         uint16_t copied = len < sizeof(data) ? len : sizeof(data);
         if (os_mbuf_copydata(event->notify_rx.om, 0, copied, data) == 0) {
+            for (unsigned i = 0; i < atvv_count; ++i) {
+                if (event->notify_rx.attr_handle == atvv_notify[i].value) {
+                    if (event->notify_rx.attr_handle == atvv_rx && copied == len)
+                        usb_audio_atvv_data(data, len);
+                    if (event->notify_rx.attr_handle == atvv_ctl && len >= 1) {
+                        if (data[0] == 0x04 && len >= 4 && atvv_version == 10)
+                            usb_audio_atvv_start(data[2]);
+                        else if (data[0] == 0x0a && len >= 7 && atvv_version == 10)
+                            usb_audio_atvv_sync((int16_t)((data[4] << 8) | data[5]), data[6]);
+                        else if (data[0] == 0x00)
+                            usb_audio_atvv_stop();
+                    }
+                    if (event->notify_rx.attr_handle == atvv_ctl && len >= 3 && data[0] == 0x0b) {
+                        if (data[1] == 0 && data[2] == 4 && len >= 9) {
+                            atvv_version = 4;
+                            atvv_codec = (data[4] & 2) ? 2 : (data[4] & 1);
+                        } else if (data[1] == 1 && data[2] == 0 && len >= 7) {
+                            atvv_version = 10;
+                            atvv_codec = (data[3] & 2) ? 2 : (data[3] & 1);
+                            atvv_mode = data[4];
+                        }
+                        ESP_LOGI(BLE_TAG, "ATVV negotiated version=%u codec=%u", atvv_version, atvv_codec);
+                    } else if (event->notify_rx.attr_handle == atvv_ctl && len >= 4 &&
+                               data[0] == 0x04 && atvv_version == 10) {
+                        atvv_stream = data[3];
+                    }
+                    return 0;
+                }
+            }
             if (len >= 20 && is_feature_report(event->notify_rx.attr_handle)) {
                 usb_audio_submit(data, len);
                 break;
             }
-            ESP_LOGI(BLE_TAG, "HID report handle=%u length=%u%s", event->notify_rx.attr_handle, len,
-                     copied < len ? " (truncated)" : "");
-            ESP_LOG_BUFFER_HEX(BLE_TAG, data, copied);
+
+            if (atvv_version && atvv_codec && atvv_mode == 0 && len == 8) {
+                bool input_report = false, pressed = false;
+                for (unsigned i = 0; i < hid_inventory_count; ++i)
+                    if (hid_inventory[i].value == event->notify_rx.attr_handle && hid_inventory[i].report_type == 1)
+                        input_report = true;
+                for (unsigned i = 2; i < 8; ++i) if (data[i] == HID_KEY_F5) pressed = true;
+                if (input_report && (!atvv_key_pressed || atvv_key_handle == event->notify_rx.attr_handle) &&
+                    pressed != atvv_key_pressed) {
+                    atvv_key_pressed = pressed;
+                    if (pressed) {
+                        atvv_key_handle = event->notify_rx.attr_handle;
+                        const uint8_t open[] = {0x0c, 0x00, atvv_codec};
+                        atvv_stream = 0;
+                        atvv_write(event->notify_rx.conn_handle, open, atvv_version == 4 ? 3 : 2);
+                    } else {
+                        const uint8_t close[] = {0x0d, atvv_stream};
+                        atvv_write(event->notify_rx.conn_handle, close, atvv_version == 4 ? 1 : 2);
+                    }
+                }
+            }
             if (keyboard_handle && event->notify_rx.attr_handle == keyboard_handle && len == 8) {
                 uint16_t keys = 0;
-                for (unsigned i = 2; i < 8; ++i) {
-                    switch (data[i]) {
+                for (unsigned i = keyboard_wide ? 0 : 2; i < 8; i += keyboard_wide ? 2 : 1) {
+                    unsigned code = keyboard_wide ? data[i] | (data[i + 1] << 8) : data[i];
+                    switch (code) {
                     case HID_KEY_F5: keys |= KEY_F5; break;
                     case HID_KEY_ARROW_UP: keys |= KEY_UP; break;
                     case HID_KEY_ARROW_DOWN: keys |= KEY_DOWN; break;
@@ -672,7 +850,7 @@ static int scan_event(struct ble_gap_event *event, void *arg)
                 if (voice_pressed != pressed) {
                     voice_pressed = pressed;
                     ESP_LOGI(BLE_TAG, "Voice key state=%u", voice_pressed);
-                    if (!pressed) usb_audio_stop();
+                    if (!pressed && !atvv_version) usb_audio_stop();
                 }
                 forward_key_state(keys);
             }
@@ -680,6 +858,7 @@ static int scan_event(struct ble_gap_event *event, void *arg)
         break;
     }
     case BLE_GAP_EVENT_DISCONNECT:
+        usb_audio_atvv_stop();
         ESP_LOGW(BLE_TAG, "Disconnected: reason=%d; scanning again", event->disconnect.reason);
         remote_connected = false;
         setup_set_disconnected();

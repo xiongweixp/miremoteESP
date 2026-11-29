@@ -1,4 +1,4 @@
-idf_component_register(SRCS "main.c" "setup.c" "usb_audio.c" "sbc/sbc.c" "sbc/sbc_primitives.c" INCLUDE_DIRS "." REQUIRES esp_driver_gpio espressif__esp_tinyusb bt nvs_flash esp_wifi esp_event esp_netif esp_http_server json)
+idf_component_register(SRCS "main.c" "setup.c" "usb_audio.c" "atvv_adpcm.c" "sbc/sbc.c" "sbc/sbc_primitives.c" INCLUDE_DIRS "." REQUIRES esp_driver_gpio espressif__esp_tinyusb bt nvs_flash esp_wifi esp_event esp_netif esp_http_server json)
 
 idf_component_get_property(tinyusb_target espressif__tinyusb COMPONENT_LIB)
 target_compile_definitions(${tinyusb_target} PUBLIC
